@@ -295,9 +295,9 @@ service.register('status', function (message) {
 
 /* Backup and restore from a phone. The TV has no files and a poor keyboard, so
    while the app's Backup popup is open this serves a small page on the home
-   network (the TV shows its address as a QR code). The phone can download the
-   app's saved data, or send a backup file or a list of channel names back. The
-   app polls for what arrives and asks on the TV before applying anything.
+   network (the TV shows its address as a QR code). The phone can search Kick
+   and pick channels to add, download the app's saved data, or send a backup file
+   back. The app polls for what arrives and asks on the TV before applying anything.
    The secret token in the path keeps other devices on the network out, and the
    server shuts itself down once the app stops polling. */
 var http = require('http');
@@ -306,8 +306,15 @@ var os = require('os');
 var SHARE_PORT = 8764;
 var SHARE_IDLE_MS = 20000;              // the app polls every 2s while the popup is open
 var SHARE_MAX_UPLOAD = 2 * 1024 * 1024;
-var share = { server: null, port: 0, token: '', backup: '', names: [], inbox: null,
+var SHARE_MAX_SEARCHES = 4;             // Kick searches in flight for the phone page, all phones together
+var SHARE_MAX_RESULTS = 20;
+var SLUG_RE = /^[a-z0-9_-]{1,40}$/;
+// tv: what the app last said it is doing with what the phone sent ('idle', 'asking'
+// on screen, or 'adding'), so the phone page can say what happened to it.
+var TV_STATES = { idle: true, asking: true, adding: true };
+var share = { server: null, port: 0, token: '', backup: '', names: [], slugs: [], tv: 'idle', inbox: null,
               lastPoll: 0, visits: 0, idleTimer: null };
+var shareSearches = 0;
 
 function lanAddresses() {
   var out = [], ifs = os.networkInterfaces();
@@ -324,7 +331,51 @@ function lanAddresses() {
 function stopShare() {
   if (share.idleTimer) { clearInterval(share.idleTimer); share.idleTimer = null; }
   if (share.server) { try { share.server.close(); } catch (e) {} share.server = null; }
-  share.port = 0; share.inbox = null; share.backup = ''; share.names = []; share.visits = 0;
+  share.port = 0; share.inbox = null; share.backup = ''; share.names = []; share.slugs = []; share.tv = 'idle'; share.visits = 0;
+}
+
+function queryParam(url, name) {
+  var parts = (String(url || '').split('?')[1] || '').split('&');
+  for (var i = 0; i < parts.length; i++) {
+    var eq = parts[i].indexOf('=');
+    if (eq === -1 || parts[i].slice(0, eq) !== name) continue;
+    try { return decodeURIComponent(parts[i].slice(eq + 1).replace(/\+/g, ' ')); } catch (e) { return null; }
+  }
+  return null;
+}
+// Kick's search answer, cut down to what a result row on the phone shows. A slug the
+// TV could not add is left out, and a picture has to be a plain https address.
+function searchChannels(body) {
+  var data = JSON.parse(body), out = [];
+  var list = (data && Array.isArray(data.channels)) ? data.channels : [];
+  for (var i = 0; i < list.length && out.length < SHARE_MAX_RESULTS; i++) {
+    var c = list[i];
+    if (!c || typeof c.slug !== 'string' || !SLUG_RE.test(c.slug)) continue;
+    var user = c.user || {}, pic = user.profilePic || user.profile_pic;
+    out.push({ slug: c.slug,
+      name: typeof user.username === 'string' && user.username ? user.username : c.slug,
+      pic: typeof pic === 'string' && /^https:\/\//.test(pic) ? pic : '',
+      live: !!(c.isLive || c.is_live),
+      followers: Number(c.followersCount || c.followers_count) || 0 });
+  }
+  return out;
+}
+// A page cannot ask Kick itself (Kick does not send the headers a browser needs
+// for that), so the phone's search box goes through here.
+function shareSearch(req, json) {
+  var q = queryParam(req.url, 'q');
+  q = q === null ? '' : q.replace(/\s+/g, ' ').trim();
+  if (q.length < 2 || q.length > 40) { json(400, { ok: false, error: 'bad query' }); return; }
+  if (shareSearches >= SHARE_MAX_SEARCHES) { json(429, { ok: false, error: 'busy' }); return; }
+  shareSearches++;
+  kickGet('/api/search?searched_word=' + encodeURIComponent(q), function (err, status, body) {
+    shareSearches--;
+    if (err) { json(502, { ok: false, error: String(err) }); return; }
+    if (status !== 200) { json(502, { ok: false, error: 'kick ' + status }); return; }
+    var channels;
+    try { channels = searchChannels(body); } catch (e) { json(502, { ok: false, error: 'parse' }); return; }
+    json(200, { ok: true, channels: channels });
+  });
 }
 
 function escapeHtml(s) {
@@ -333,44 +384,234 @@ function escapeHtml(s) {
   });
 }
 
+var SHARE_PAGE_CSS = [
+  '*{box-sizing:border-box}[hidden]{display:none!important}',
+  'body{font:16px/1.45 -apple-system,system-ui,sans-serif;background:#0b0e0f;color:#e7e9ea;margin:0 auto;padding:20px 16px 150px;max-width:560px}',
+  'h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:30px 0 8px}p{color:#9a9a9d;margin:6px 0}',
+  'a.btn,button{display:inline-block;background:#53fc18;color:#0b0e0f;font:inherit;font-weight:700;border:0;border-radius:10px;padding:12px 18px;text-decoration:none}',
+  'input[type=search],textarea{width:100%;background:#17191b;color:#e7e9ea;border:1px solid #3a3d40;border-radius:10px;padding:12px;font:inherit;-webkit-appearance:none}',
+  'input[type=search]:focus,textarea:focus{outline:0;border-color:#53fc18}',
+  'textarea{min-height:110px}input[type=file]{color:#9a9a9d;margin:6px 0 10px;max-width:100%}',
+  '#hint{color:#9a9a9d;margin:10px 2px 0}#hint:empty{display:none}',
+  '.row{display:flex;align-items:center;padding:10px;margin-top:8px;background:#17191b;border:1px solid #24282b;border-radius:12px;cursor:pointer;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}',
+  '.row.picked{border-color:#53fc18;background:#14200f}.row.ontv{opacity:.55;cursor:default}',
+  '.av{width:44px;height:44px;border-radius:50%;background:#2a2e32;color:#b7bbbd;flex:none;margin-right:12px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;overflow:hidden}',
+  '.av img{width:100%;height:100%;object-fit:cover}',
+  '.mid{flex:1;min-width:0}.name{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sub{color:#9a9a9d;font-size:14px}',
+  '.live{color:#fff;background:#e0283b;border-radius:4px;font-size:11px;font-weight:800;padding:1px 5px;margin-left:8px}',
+  '.tag{flex:none;margin-left:10px;font-weight:700;font-size:14px;color:#53fc18;border:1px solid #53fc18;border-radius:999px;padding:6px 12px}',
+  '.picked .tag{background:#53fc18;color:#0b0e0f}.ontv .tag{color:#9a9a9d;border-color:#3a3d40}',
+  'details{margin-top:14px}summary{color:#b7bbbd;cursor:pointer;padding:6px 0}',
+  'ul{columns:2;padding-left:18px;color:#b7bbbd;margin:8px 0}',
+  '#foot{position:fixed;left:0;right:0;bottom:0;background:#17191b;border-top:1px solid #2f3438;padding:12px 16px;padding-bottom:calc(12px + env(safe-area-inset-bottom))}',
+  '#foot>div{max-width:528px;margin:0 auto}#msg{font-weight:700}#msg:empty,#picked:empty{display:none}',
+  '#picked{color:#9a9a9d;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#add{width:100%;margin-top:8px}'
+].join('');
+
+/* The page's script. It runs on the phone, never here: sharePage() sends this
+   function's source, so it can use nothing from this file. boot.slugs is the TV's
+   list when the page was made.
+   Search results are tapped into a list of picks, which is sent to the TV in one
+   go; the TV asks once, and the page then watches `state` until it can say which
+   of them made it. */
+function sharePageClient(boot) {
+  var OFFLINE = 'Could not reach the TV. Is the QR code still on its screen?';
+  var tv = boot.slugs.slice();       // channels the TV has
+  var results = [], picked = [];     // picked: [{slug, name}]
+  var searching = false, typed = null;
+  var sending = false, awaiting = null, polls = 0, pollTimer = null;
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function onTv(slug) { return tv.indexOf(slug) !== -1; }
+  function slugOf(p) { return p.slug; }
+  function nameOf(p) { return p.name; }
+  function isPicked(slug) { return picked.map(slugOf).indexOf(slug) !== -1; }
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+  function short(n) {
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+    return String(n);
+  }
+  function hint(text) { $('hint').textContent = text; }
+  function say(text) { $('msg').textContent = text; render(); }
+
+  // Made once per result and kept on it: every tap redraws the rows, and a new
+  // picture element each time would blink. The letter shows until (and unless)
+  // the picture has loaded.
+  function picture(c) {
+    if (c.av) return c.av;
+    var av = c.av = el('div', 'av', c.name.charAt(0).toUpperCase());
+    if (c.pic) {
+      var img = el('img');
+      img.setAttribute('alt', '');
+      img.onload = function () { av.textContent = ''; av.appendChild(img); };
+      img.src = c.pic;
+    }
+    return av;
+  }
+  function row(c) {
+    var state = onTv(c.slug) ? 'ontv' : isPicked(c.slug) ? 'picked' : '';
+    var r = el('div', 'row' + (state ? ' ' + state : ''));
+    r.appendChild(picture(c));
+    var mid = el('div', 'mid'), sub = el('div', 'sub', short(c.followers) + (c.followers === 1 ? ' follower' : ' followers'));
+    if (c.live) sub.appendChild(el('span', 'live', 'LIVE'));
+    mid.appendChild(el('div', 'name', c.name));
+    mid.appendChild(sub);
+    r.appendChild(mid);
+    r.appendChild(el('span', 'tag', state === 'ontv' ? 'On TV' : state === 'picked' ? 'Picked' : 'Add'));
+    r.onclick = function () {
+      if (onTv(c.slug)) return;
+      if (isPicked(c.slug)) picked = picked.filter(function (p) { return p.slug !== c.slug; });
+      else picked.push({ slug: c.slug, name: c.name });
+      render();
+    };
+    return r;
+  }
+  function render() {
+    var box = $('results');
+    box.textContent = '';
+    results.forEach(function (c) { box.appendChild(row(c)); });
+    // While the TV is still dealing with exactly these picks there is nothing to send.
+    var same = awaiting && awaiting.map(slugOf).join() === picked.map(slugOf).join();
+    var add = $('add');
+    add.hidden = !picked.length || sending || !!same;
+    add.textContent = 'Add ' + picked.length + ' to TV';
+    $('picked').textContent = add.hidden ? '' : picked.map(nameOf).join(', ');
+    $('foot').hidden = add.hidden && !$('msg').textContent;
+  }
+
+  // One search at a time. An answer for text that has since changed is dropped and
+  // the current text searched instead, so the newest thing typed always wins.
+  function query() { return $('q').value.replace(/\s+/g, ' ').trim(); }
+  function search() {
+    var q = query();
+    if (q.length < 2) { results = []; hint(''); render(); return; }
+    if (searching) return;
+    searching = true;
+    hint('Searching...');
+    fetch('search?q=' + encodeURIComponent(q)).then(function (r) { return r.json(); }).then(function (j) {
+      return j.ok ? j.channels : (j.error === 'busy' ? 'Too many searches at once. Try again.' : 'Kick did not answer. Try again.');
+    }, function () { return OFFLINE; }).then(function (answer) {
+      searching = false;
+      if (query() !== q) { search(); return; }
+      results = typeof answer === 'string' ? [] : answer;
+      hint(typeof answer === 'string' ? answer : results.length ? '' : 'No channel found for "' + q + '".');
+      render();
+    });
+  }
+  $('q').oninput = function () { clearTimeout(typed); typed = setTimeout(search, 300); };
+
+  function post(body, done) {
+    fetch('restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { return j.ok ? '' : 'Not sent: ' + (j.error || 'error'); }, function () { return OFFLINE; })
+      .then(done);
+  }
+  function send(list) {
+    sending = true;
+    say('Sending...');
+    post({ kind: 'names', data: list.map(slugOf) }, function (problem) {
+      sending = false;
+      if (problem) { say(problem); return; }
+      awaiting = list; polls = 0;
+      say('Sent. Press OK on the TV to add.');
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(poll, 1000);
+    });
+  }
+  function showBackup(names) {
+    $('count').textContent = plural(names.length, 'channel') + ' on the TV';
+    var ul = $('list');
+    ul.textContent = '';
+    names.forEach(function (n) { ul.appendChild(el('li', '', n)); });
+  }
+  function poll() {
+    polls++;
+    fetch('state').then(function (r) { return r.json(); }).then(function (j) { return j.ok ? j : null; }, function () { return null; }).then(function (j) {
+      if (!awaiting) return;
+      if (j) { tv = j.slugs; showBackup(j.names); }
+      if (j && !j.waiting && j.tv === 'idle') { finish(); return; }
+      if (polls >= 120) { awaiting = null; say('Still waiting for the TV. Look at its screen.'); return; }
+      say(!j ? OFFLINE : j.tv === 'adding' ? 'Adding on the TV...' : 'Sent. Press OK on the TV to add.');
+      pollTimer = setTimeout(poll, 1500);
+    });
+  }
+  function finish() {
+    var done = awaiting.filter(function (p) { return onTv(p.slug); });
+    var rest = awaiting.filter(function (p) { return !onTv(p.slug); });
+    awaiting = null;
+    picked = picked.filter(function (p) { return !onTv(p.slug); });
+    say([done.length ? 'Added ' + plural(done.length, 'channel') + ' to the TV.' : '',
+         rest.length ? 'Not added: ' + rest.map(nameOf).join(', ') + '.' : ''].join(' ').trim());
+  }
+  $('add').onclick = function () { if (picked.length && !sending) send(picked.slice()); };
+
+  // The same clean-up the TV does, so the page knows what it is waiting for.
+  $('send').onclick = function () {
+    var seen = [], list = [];
+    $('names').value.split(/[\s,;]+/).forEach(function (raw) {
+      var s = raw.toLowerCase().replace(/^https?:\/\/(www\.)?kick\.com\//, '').replace(/[\/?#].*$/, '');
+      if (!/^[a-z0-9_-]{1,40}$/.test(s) || seen.indexOf(s) !== -1) return;
+      seen.push(s);
+      if (!onTv(s)) list.push({ slug: s, name: s });
+    });
+    if (!seen.length) say('Type at least one name.');
+    else if (!list.length) say('The TV already has ' + (seen.length === 1 ? 'that channel.' : 'those channels.'));
+    else if (!sending) send(list);
+  };
+  $('file').onchange = function (e) {
+    var f = e.target.files[0];
+    if (!f) return;
+    var rd = new FileReader();
+    rd.onload = function () {
+      var d;
+      try { d = JSON.parse(rd.result); } catch (x) { say('That file is not a Kick TV backup.'); return; }
+      say('Sending...');
+      post({ kind: 'backup', data: d }, function (problem) { say(problem || 'Sent. Confirm on the TV.'); });
+    };
+    rd.readAsText(f);
+  };
+  render();
+}
+
 function sharePage() {
   var names = share.names.map(function (n) { return '<li>' + escapeHtml(n) + '</li>'; }).join('');
-  return '<!doctype html><html><head><meta charset="utf-8">' +
+  // "<" is escaped so nothing in the data can end the script element early
+  var boot = JSON.stringify({ slugs: share.slugs }).replace(/</g, '\\u003c');
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>Kick TV backup</title><style>' +
-    'body{font:16px/1.45 -apple-system,system-ui,sans-serif;background:#0b0e0f;color:#e7e9ea;margin:0;padding:20px;max-width:560px}' +
-    'h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px}p{color:#9a9a9d;margin:6px 0}' +
-    'a.btn,button{display:inline-block;background:#53fc18;color:#0b0e0f;font-weight:700;border:0;border-radius:10px;' +
-    'padding:12px 18px;font-size:16px;text-decoration:none}' +
-    'textarea{width:100%;box-sizing:border-box;min-height:110px;background:#17191b;color:#e7e9ea;border:1px solid #3a3d40;' +
-    'border-radius:10px;padding:10px;font-size:16px}input[type=file]{color:#9a9a9d;margin:6px 0 10px}' +
-    'ul{columns:2;padding-left:18px;color:#b7bbbd;margin:8px 0}#msg{margin-top:14px;font-weight:700}' +
-    '</style></head><body>' +
-    '<h1>Kick TV</h1><p>Your channels and settings, from the TV.</p>' +
-    '<h2>Back up</h2><p>' + share.names.length + ' channels</p><ul>' + names + '</ul>' +
-    '<a class="btn" href="backup.json" download="kick-tv-backup.json">Download backup</a>' +
+    // this page's address is the secret; keep it out of picture requests
+    '<meta name="referrer" content="no-referrer">' +
+    '<title>Kick TV</title><style>' + SHARE_PAGE_CSS + '</style></head><body>' +
+    '<h1>Kick TV</h1><p>Add channels to your TV, or back up your list.</p>' +
+    '<h2>Add channels</h2>' +
+    '<input id="q" type="search" placeholder="Search Kick" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">' +
+    '<div id="hint"></div><div id="results"></div>' +
+    '<details><summary>Paste a list instead</summary>' +
+    '<p>Channel names or kick.com links, one per line or separated by commas.</p>' +
+    '<textarea id="names" placeholder="xqc, trainwreckstv" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>' +
+    '<p><button id="send">Send to TV</button></p></details>' +
+    '<h2>Back up</h2><p id="count">' + share.names.length + (share.names.length === 1 ? ' channel' : ' channels') + ' on the TV</p>' +
+    '<details><summary>Show them</summary><ul id="list">' + names + '</ul></details>' +
+    '<p><a class="btn" href="backup.json" download="kick-tv-backup.json">Download backup</a></p>' +
     '<h2>Restore</h2><p>Pick a backup file saved from here. The TV asks before it changes anything.</p>' +
     '<input type="file" id="file" accept=".json,application/json">' +
-    '<h2>Add channels</h2><p>Channel names or kick.com links, one per line or separated by commas.</p>' +
-    '<textarea id="names" placeholder="xqc, trainwreckstv"></textarea>' +
-    '<p><button id="send">Send to TV</button></p><div id="msg"></div>' +
-    '<script>' +
-    'var msg=document.getElementById("msg");' +
-    'function post(body){msg.textContent="Sending...";fetch("restore",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})' +
-    '.then(function(r){return r.json()}).then(function(j){msg.textContent=j.ok?"Sent. Confirm on the TV.":("Not sent: "+(j.error||"error"))})' +
-    '.catch(function(){msg.textContent="Could not reach the TV. Is the Backup screen still open?"})}' +
-    'document.getElementById("file").onchange=function(e){var f=e.target.files[0];if(!f)return;var rd=new FileReader();' +
-    'rd.onload=function(){var d;try{d=JSON.parse(rd.result)}catch(x){msg.textContent="That file is not a Kick TV backup.";return}' +
-    'post({kind:"backup",data:d})};rd.readAsText(f)};' +
-    'document.getElementById("send").onclick=function(){var t=document.getElementById("names").value;' +
-    'var l=t.split(/[\\s,;]+/).filter(function(x){return x});if(!l.length){msg.textContent="Type at least one name.";return}' +
-    'post({kind:"names",data:l})};' +
-    '</script></body></html>';
+    '<div id="foot" hidden><div><div id="msg"></div><div id="picked"></div><button id="add" hidden></button></div></div>' +
+    '<script>(' + sharePageClient.toString() + ')(' + boot + ')</script></body></html>';
 }
 
 function shareHandler(req, res) {
   var parts = String(req.url || '').split('?')[0].split('/');   // ['', token, file]
-  if (parts[1] !== share.token || !share.token) { res.writeHead(404); res.end(); return; }
+  // share.server: closing the server stops new connections only. A phone that kept
+  // one open would otherwise go on being answered after the popup is gone.
+  if (!share.server || parts[1] !== share.token || !share.token) {
+    res.writeHead(404, { Connection: 'close' }); res.end(); return;
+  }
   var file = parts[2] || '';
   function json(code, obj) {
     res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -389,6 +630,11 @@ function shareHandler(req, res) {
     res.writeHead(200, { 'Content-Type': 'application/json',
       'Content-Disposition': 'attachment; filename="kick-tv-backup.json"', 'Cache-Control': 'no-store' });
     res.end(share.backup);
+    return;
+  }
+  if (req.method === 'GET' && file === 'search') { shareSearch(req, json); return; }
+  if (req.method === 'GET' && file === 'state') {
+    json(200, { ok: true, tv: share.tv, waiting: !!share.inbox, slugs: share.slugs, names: share.names });
     return;
   }
   if (req.method === 'POST' && file === 'restore') {
@@ -434,7 +680,9 @@ function startShare(cb) {
   server.listen(SHARE_PORT, '0.0.0.0');
 }
 
-// payload: { token, backup (JSON text), names (display names) }
+// payload: { token, backup (JSON text), names (display names), slugs (the same
+// channels as Kick names them), state (see TV_STATES) }. Called again with the
+// same token whenever the app's list changes, which keeps the address.
 service.register('shareStart', function (message) {
   var p = message.payload || {};
   if (typeof p.token !== 'string' || !/^[A-Za-z0-9]{12,64}$/.test(p.token) || typeof p.backup !== 'string') {
@@ -443,6 +691,8 @@ service.register('shareStart', function (message) {
   share.token = p.token;
   share.backup = p.backup;
   share.names = Array.isArray(p.names) ? p.names.slice(0, 2000).map(String) : [];
+  share.slugs = Array.isArray(p.slugs) ? p.slugs.filter(function (s) { return typeof s === 'string' && SLUG_RE.test(s); }).slice(0, 2000) : [];
+  share.tv = TV_STATES[p.state] === true ? p.state : 'idle';
   share.lastPoll = Date.now();
   startShare(function (err) {
     if (err) { message.respond({ ok: false, error: err }); return; }
@@ -450,13 +700,18 @@ service.register('shareStart', function (message) {
   });
 });
 
-// Hands over whatever the phone sent since the last poll (once), and keeps the server alive.
+// Hands over whatever the phone sent since the last poll (once), and keeps the server
+// alive. payload: { token, state }. An app in the middle of adding channels cannot
+// take more, so what arrived meanwhile waits for its next free poll.
 service.register('sharePoll', function (message) {
   var p = message.payload || {};
   share.lastPoll = Date.now();
   var running = !!share.server && p.token === share.token;
-  var inbox = running ? share.inbox : null;
-  if (running) share.inbox = null;
+  var state = TV_STATES[p.state] === true ? p.state : 'idle';
+  var inbox = running && state !== 'adding' ? share.inbox : null;
+  if (inbox) share.inbox = null;
+  // handing something over puts a question on the TV, before the app's next poll can say so
+  if (running) share.tv = inbox ? 'asking' : state;
   message.respond({ ok: true, running: running, visits: running ? share.visits : 0, inbox: inbox });
 });
 

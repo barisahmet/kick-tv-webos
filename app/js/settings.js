@@ -470,7 +470,7 @@ var SETTINGS_DESC = {
   hideOffline: 'Put offline channels in a collapsed group at the bottom. Open the group whenever you need it.',
   hideBots: 'Hide fake streams from Browse — the ones with random channel names and random titles that pad their viewer counts.',
   blockedcats: 'Categories you would rather not see. Followed channels streaming in one drop to the bottom of the list, greyed out, and stay quiet. Block a category from Browse, then Categories.',
-  backup: 'Save your channels and settings to your phone, bring them back after a reinstall, or add channels by typing names on the phone. Scan the code with the phone camera.',
+  backup: 'Scan the code with your phone camera to search Kick and add channels from there, save your channels and settings to the phone, or bring them back after a reinstall.',
   diagnostics: 'Show playback quality, network, buffer, live delay, frame and recovery information.',
   sleepMin: 'Stop playback and darken the screen after this long. A warning shows for the last minute; any button then keeps the stream on. The timer is off again the next time the app starts.',
   dim: 'Reduce screen brightness. Press OK or select the label for strength, scope and startup behavior, or press 0 while watching.',

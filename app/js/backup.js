@@ -1,12 +1,13 @@
 'use strict';
-/* Backup and restore through a phone, opened from the Settings row. The service
-   serves a page on the home network while this popup is open; the TV shows its
-   address as a QR code. Whatever the phone sends back waits here until it is
-   confirmed on the TV. */
+/* Backup, restore and adding channels through a phone, opened from the Settings
+   row. The service serves a page on the home network while this popup is open; the
+   TV shows its address as a QR code. On that page the phone searches Kick and picks
+   channels, or sends a backup file. Whatever it sends waits here until it is
+   confirmed on the TV, and the page is told how that went (see backupTvState). */
 var BACKUP_POLL_MS = 2000;
 // Machine-local or big, and rebuilt on their own: not worth carrying to another TV.
 var BACKUP_SKIP_KEYS = { 'kicktv.channelcache': true, 'kicktv.lastplay': true };
-var backup = { open: false, token: '', timer: null, url: '', inbox: null, choice: 0, choices: [], busy: false, starting: false, importJob: null, retryNames: [] };
+var backup = { open: false, token: '', timer: null, url: '', inbox: null, choice: 0, choices: [], busy: false, starting: false, stale: false, importJob: null, retryNames: [] };
 
 function lunaCall(method, params, cb) {
   var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
@@ -66,37 +67,52 @@ function openBackup() {
   touchSettings();
 }
 function closeBackup() {
+  backup.open = false;                    // first: a cancelled import must not bring the page back up
   cancelBackupImport();
-  backup.open = false;
   clearInterval(backup.timer); backup.timer = null;
   document.getElementById('backupmodal').className = 'hidden';
   lunaCall('shareStop', {}, function () {});
   if (settings.open) { renderSettings(); touchSettings(); }     // brings the row's description back
 }
-function startBackupShare() {
-  if (backup.starting) return;
-  backup.starting = true;
+// What the popup is doing with what the phone sent. The service passes it on, so
+// the phone page can say "press OK on the TV", "adding" and, once this is idle
+// again, which channels made it.
+function backupTvState() { return backup.busy ? 'adding' : backup.inbox ? 'asking' : 'idle'; }
+// Starts the page, and is called again whenever the list changes: the same token
+// keeps the address, and the page and the backup it offers get the new list.
+// keepStatus leaves the status line alone when an import's progress or result is on it.
+function startBackupShare(keepStatus) {
+  if (backup.starting) { backup.stale = true; return; }   // the list moved on mid-call: go again after it
+  backup.starting = true; backup.stale = false;
   var snap = backupSnapshot(), tok = backup.token;
-  lunaCall('shareStart', { token: tok, backup: JSON.stringify(snap, null, 1), names: snap.channels }, function (err, r) {
+  lunaCall('shareStart', { token: tok, backup: JSON.stringify(snap, null, 1), names: snap.channels,
+                           slugs: getFavorites(), state: backupTvState() }, function (err, r) {
     backup.starting = false;
     if (!backup.open || backup.token !== tok) return;
     if (err || !r.addresses || !r.addresses.length) {
-      setBackupStatus(err ? 'Could not start the backup page (' + err + ').' : 'The TV is not on a network.');
-      return;
+      if (!keepStatus) setBackupStatus(err ? 'Could not start the backup page (' + err + ').' : 'The TV is not on a network.');
+    } else {
+      var url = 'http://' + r.addresses[0] + ':' + r.port + '/' + tok + '/';
+      if (url !== backup.url) {
+        backup.url = url;
+        drawBackupQr(url);
+        document.getElementById('backup-url').textContent = url.replace(/^http:\/\//, '');
+      }
+      if (!keepStatus) setBackupStatus('Waiting for your phone...');
     }
-    backup.url = 'http://' + r.addresses[0] + ':' + r.port + '/' + tok + '/';
-    drawBackupQr(backup.url);
-    document.getElementById('backup-url').textContent = backup.url.replace(/^http:\/\//, '');
-    setBackupStatus('Waiting for your phone...');
+    if (backup.stale) startBackupShare(true);
   });
 }
 function pollBackup() {
-  if (!backup.open || backup.busy) return;
+  if (!backup.open) return;
   var token = backup.token;
-  lunaCall('sharePoll', { token: token }, function (err, r) {
-    if (!backup.open || backup.busy || token !== backup.token || err) return;
+  // Polled through an import too: that keeps the page up, and the state tells the
+  // service to hold back anything new from the phone until the import is over.
+  lunaCall('sharePoll', { token: token, state: backupTvState() }, function (err, r) {
+    if (!backup.open || token !== backup.token || err) return;
     // the service can be restarted under us; bring the same address back up
-    if (!r.running) { startBackupShare(); return; }
+    if (!r.running) { startBackupShare(backup.busy || !!backup.importJob); return; }
+    if (backup.busy) return;
     if (r.visits && !backup.inbox && !backup.importJob) setBackupStatus('Phone connected.');
     if (r.inbox) receiveBackupInbox(r.inbox);
   });
@@ -197,6 +213,7 @@ function backupChoose() {
     if (Array.isArray(pins)) pins.forEach(function (s) { if (isFavorite(s) && !isPinned(s)) togglePin(s); });
     backupAskDone('Added ' + added + ' channel' + (added === 1 ? '' : 's') + '.');
     fetchFavorites(function () { if (state.sidebarOpen) renderSidebar(); });
+    if (added) startBackupShare(true);
     return;
   }
   if (c.act === 'names') addBackupNames(inbox.slugs);
@@ -215,6 +232,8 @@ function finishBackupImport(job, cancelled) {
     (backup.retryNames.length ? ' Retry ' + backup.retryNames.length + ' remaining.' : ''));
   updateBackupImportButtons();
   if (job.added.length) fetchFavorites(function () { if (state.sidebarOpen) renderSidebar(); });
+  // the phone page learns what was added from the list it is sent here
+  if (job.added.length && backup.open) startBackupShare(true);
 }
 function cancelBackupImport() {
   var job = backup.importJob;

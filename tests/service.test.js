@@ -8,7 +8,13 @@ const source = fs.readFileSync(path.join(__dirname, '../services/com.barisahmet.
 
 // unsupportedCurves: curve names this TV's TLS library does not know. Asking for a
 // list that contains one throws, exactly as OpenSSL 1.0.2 does for X25519.
-function harness({ unsupportedCurves = [], tlsBroken = false } = {}) {
+// keepsIdleConnections: an older Node, whose server.close() leaves a phone's
+// kept-alive connection open and still answered.
+function harness({ unsupportedCurves = [], tlsBroken = false, keepsIdleConnections = false } = {}) {
+  const realHttp = require('node:http');
+  const http = !keepsIdleConnections ? realHttp : { createServer(handler) {
+    const server = realHttp.createServer(handler); server.closeIdleConnections = () => {}; return server;
+  } };
   const handlers = {}, requests = [];
   const tls = {
     createSecureContext(options) {
@@ -34,7 +40,7 @@ function harness({ unsupportedCurves = [], tlsBroken = false } = {}) {
     }
   };
   const timers = [];
-  const context = { require: name => name === 'webos-service' ? Service : name === 'https' ? https : name === 'http' ? require('node:http') : name === 'os' ? require('node:os') : name === 'tls' ? tls : assert.fail(name), Buffer, process,
+  const context = { require: name => name === 'webos-service' ? Service : name === 'https' ? https : name === 'http' ? http : name === 'os' ? require('node:os') : name === 'tls' ? tls : assert.fail(name), Buffer, process,
     setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
     clearTimeout: t => { if (t) t.cleared = true; }, setInterval, clearInterval };
   vm.createContext(context); vm.runInContext(source, context);
@@ -313,4 +319,304 @@ test('share server: page, backup download, restore inbox, token guard, stop', as
   assert.equal((await call('sharePoll', { token: 'other' })).running, false);
   await call('shareStop', {});
   await assert.rejects(fetch(base));
+});
+
+// What a phone does with the page the TV serves: plain HTTP against the real
+// server, with Kick answered by the harness.
+async function phone(h, options = {}) {
+  const call = (name, payload) => new Promise(resolve => h.handlers[name]({ payload, respond: resolve }));
+  const token = 'abcdefghijkl1234';
+  const started = await call('shareStart', Object.assign({ token, backup: '{"v":1}', names: [] }, options));
+  const base = 'http://' + (started.addresses[0] || '127.0.0.1') + ':' + started.port + '/' + token + '/';
+  // One connection per request: every test starts its own server on the same port,
+  // and a connection kept from the previous one would reach a server that is gone.
+  const send = (method, url, body) => new Promise((resolve, reject) => {
+    const req = require('node:http').request(url, { method, agent: false }, res => {
+      let text = ''; res.setEncoding('utf8'); res.on('data', d => { text += d; });
+      res.on('end', () => resolve({ status: res.statusCode, text, get body() { return JSON.parse(text); } }));
+    });
+    req.on('error', reject); req.end(body);
+  });
+  const get = async file => { const r = await send('GET', base + file); return { status: r.status, body: r.body }; };
+  const post = (file, value) => send('POST', base + file, JSON.stringify(value));
+  // Waits for the service to ask Kick, then answers it.
+  async function kickAnswers(count, body, status = 200) {
+    for (let i = 0; i < 200 && h.requests.length < count; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(h.requests.length, count, 'the service asked Kick');
+    const request = h.requests[count - 1];
+    h.response(request, typeof body === 'string' ? body : JSON.stringify(body), status).emit('end');
+    return request;
+  }
+  return { call, token, base, send, get, post, kickAnswers, stop: () => call('shareStop', {}) };
+}
+
+test('phone search asks Kick for the typed name and returns only what the page shows', async () => {
+  const h = harness(), p = await phone(h);
+  try {
+    const pending = p.get('search?q=' + encodeURIComponent('xq c'));
+    const request = await p.kickAnswers(1, { channels: [
+      { id: 668, slug: 'xqc', playback_url: 'https://secret.example/master.m3u8', followersCount: 1651907, isLive: true,
+        user: { id: 676, username: 'xQc', bio: 'long text', profilePic: 'https://files.kick.com/images/user/676/a.webp' }, verified: { id: 3496 } },
+      { slug: 'quiet_one', followers_count: 12, is_live: false, user: { username: 'Quiet_One', profile_pic: 'https://files.kick.com/b.webp' }, verified: null },
+      { slug: 'nopic', user: { username: 'NoPic', profilePic: 'javascript:alert(1)' } },
+      { slug: 'Bad Slug', user: { username: 'never shown' } },
+      null
+    ], categories: [{ id: 1, name: 'Just Chatting' }] });
+    assert.equal(request.options.host, 'kick.com');
+    assert.equal(request.options.path, '/api/search?searched_word=xq%20c');
+    assert.deepEqual(await pending, { status: 200, body: { ok: true, channels: [
+      { slug: 'xqc', name: 'xQc', pic: 'https://files.kick.com/images/user/676/a.webp', live: true, followers: 1651907 },
+      { slug: 'quiet_one', name: 'Quiet_One', pic: 'https://files.kick.com/b.webp', live: false, followers: 12 },
+      { slug: 'nopic', name: 'NoPic', pic: '', live: false, followers: 0 }
+    ] } });
+  } finally { await p.stop(); }
+});
+
+test('phone search refuses queries it should not forward, without asking Kick', async () => {
+  const h = harness(), p = await phone(h);
+  try {
+    for (const file of ['search', 'search?q=', 'search?q=a', 'search?q=%20%20a%20', 'search?q=' + 'x'.repeat(41), 'search?q=%E0%A4%A']) {
+      const r = await p.get(file);
+      assert.equal(r.status, 400, file); assert.equal(r.body.ok, false, file);
+    }
+    assert.equal(h.requests.length, 0);
+    assert.equal((await p.send('GET', p.base.replace(p.token, 'wrongtoken12345') + 'search?q=xqc')).status, 404);
+    assert.equal(h.requests.length, 0, 'a wrong token never reaches Kick');
+  } finally { await p.stop(); }
+});
+
+test('phone search reports a Kick failure as a failure, not as an empty list', async () => {
+  const h = harness(), p = await phone(h);
+  try {
+    const blocked = p.get('search?q=xqc');
+    await p.kickAnswers(1, 'Just a moment...', 403);
+    assert.deepEqual(await blocked, { status: 502, body: { ok: false, error: 'kick 403' } });
+    const garbled = p.get('search?q=xqc');
+    await p.kickAnswers(2, '<html>');
+    const r = await garbled;
+    assert.equal(r.status, 502); assert.equal(r.body.ok, false);
+    const none = p.get('search?q=zzzz');
+    await p.kickAnswers(3, { channels: [], categories: [] });
+    assert.deepEqual(await none, { status: 200, body: { ok: true, channels: [] } });
+  } finally { await p.stop(); }
+});
+
+test('phone search keeps at most four Kick searches in flight', async () => {
+  const h = harness(), p = await phone(h);
+  try {
+    const waiting = [1, 2, 3, 4].map(n => p.get('search?q=name' + n));
+    for (let i = 0; i < 200 && h.requests.length < 4; i++) await new Promise(r => setTimeout(r, 5));
+    const fifth = await p.get('search?q=name5');
+    assert.equal(fifth.status, 429);
+    assert.equal(h.requests.length, 4, 'the fifth search never reached Kick');
+    await p.kickAnswers(4, { channels: [] });
+    const next = p.get('search?q=name6');
+    await p.kickAnswers(5, { channels: [] });
+    assert.equal((await next).status, 200, 'a finished search frees its place');
+    for (const request of h.requests.slice(0, 3)) h.response(request, '{"channels":[]}').emit('end');
+    await Promise.all(waiting);
+  } finally { await p.stop(); }
+});
+
+test('phone state: what is on the TV, and whether the TV is still dealing with what was sent', async () => {
+  const h = harness(), p = await phone(h, { names: ['xQc'], slugs: ['xqc', 'Not A Slug', 7] });
+  try {
+    assert.deepEqual((await p.get('state')).body, { ok: true, tv: 'idle', waiting: false, slugs: ['xqc'], names: ['xQc'] });
+    await p.post('restore', { kind: 'names', data: ['adinross'] });
+    assert.equal((await p.get('state')).body.waiting, true, 'sent, not yet picked up by the TV');
+    // The TV is in the middle of an earlier import: it must not be handed more work.
+    assert.equal((await p.call('sharePoll', { token: p.token, state: 'adding' })).inbox, null);
+    let s = (await p.get('state')).body;
+    assert.deepEqual([s.tv, s.waiting], ['adding', true]);
+    // Free again: it takes the names, and from that moment it is asking.
+    assert.equal(JSON.stringify((await p.call('sharePoll', { token: p.token, state: 'idle' })).inbox.data), '["adinross"]');
+    s = (await p.get('state')).body;
+    assert.deepEqual([s.tv, s.waiting], ['asking', false]);
+    await p.call('sharePoll', { token: p.token, state: 'adding' });
+    assert.equal((await p.get('state')).body.tv, 'adding');
+    // The app sends its new list when it is done; the address stays the same.
+    const again = await p.call('shareStart', { token: p.token, backup: '{"v":2}', names: ['xQc', 'AdinRoss'], slugs: ['xqc', 'adinross'] });
+    assert.equal(p.base.indexOf(':' + again.port + '/') !== -1, true);
+    await p.call('sharePoll', { token: p.token, state: 'idle' });
+    assert.deepEqual((await p.get('state')).body, { ok: true, tv: 'idle', waiting: false, slugs: ['xqc', 'adinross'], names: ['xQc', 'AdinRoss'] });
+    assert.equal((await p.send('GET', p.base + 'backup.json')).text, '{"v":2}', 'the download is the new list too');
+    await p.call('sharePoll', { token: p.token, state: 'nonsense' });
+    assert.equal((await p.get('state')).body.tv, 'idle', 'an unknown state is not passed on to the phone');
+  } finally { await p.stop(); }
+});
+
+test('a phone that kept its connection open is not served after the popup closes', async () => {
+  const h = harness({ keepsIdleConnections: true }), p = await phone(h);
+  const http = require('node:http'), agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const ask = file => new Promise(resolve => {
+    const req = http.get(p.base + file, { agent }, res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    req.on('error', () => resolve('closed'));
+  });
+  try {
+    assert.equal(await ask('state'), 200);
+    await p.stop();
+    // Either the connection is gone or the request is turned away; never an answer.
+    assert.notEqual(await ask('state'), 200);
+    assert.notEqual(await ask('search?q=xqc'), 200);
+    assert.equal(h.requests.length, 0, 'and nothing is asked of Kick');
+  } finally { agent.destroy(); await p.stop(); }
+});
+
+/* The phone page's own script, run against a stand-in for the phone's browser: the
+   elements the served page really has (by id), a fetch the test answers by hand,
+   and timers the test fires. Asking for an id the page lacks returns null, as a
+   browser would. */
+async function phonePage(options) {
+  const h = harness(), p = await phone(h, options);
+  const html = (await p.send('GET', p.base)).text;
+  const byId = {}, timers = [], calls = [];
+  function element(tag) {
+    let text = '';
+    const el = { tagName: String(tag).toUpperCase(), children: [], className: '', hidden: false, value: '', style: {}, attrs: {},
+      appendChild(child) { el.children.push(child); return child; },
+      setAttribute(name, value) { el.attrs[name] = String(value); } };
+    Object.defineProperty(el, 'textContent', {
+      get: () => [text].concat(el.children.map(c => c.textContent)).join(' ').trim(),
+      set: value => { text = String(value); el.children = []; } });
+    return el;
+  }
+  for (const m of html.matchAll(/<(\w+)\s[^>]*\bid="([^"]+)"[^>]*>/g)) {
+    byId[m[2]] = element(m[1]); byId[m[2]].hidden = /\shidden[\s>]/.test(m[0]);
+  }
+  const context = {
+    document: { getElementById: id => byId[id] || null, createElement: element },
+    fetch: (url, init) => new Promise((resolve, reject) => calls.push({ url, init,
+      answer: (body, status = 200) => resolve({ status, ok: status < 400, json: async () => body }),
+      fail: () => reject(Error('offline')) })),
+    setTimeout: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; },
+    clearTimeout: t => { const i = timers.indexOf(t); if (i !== -1) timers.splice(i, 1); }
+  };
+  vm.createContext(context);
+  vm.runInContext(html.match(/<script>([\s\S]*)<\/script>/)[1], context);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const page = {
+    el: id => byId[id], calls, timers, settle,
+    last: () => calls[calls.length - 1],
+    rows: () => byId.results.children,
+    async tick() { timers.splice(0).forEach(t => t.fn()); await settle(); },
+    async type(text) { byId.q.value = text; byId.q.oninput(); await page.tick(); },
+    async answer(body, status) { page.last().answer(body, status); await settle(); },
+    async press(target) { (typeof target === 'string' ? byId[target] : target).onclick(); await settle(); },
+    stop: p.stop
+  };
+  return page;
+}
+const found = (...slugs) => ({ ok: true, channels: slugs.map(slug => (
+  { slug, name: slug.toUpperCase(), pic: '', live: false, followers: 5 })) });
+const tvSays = (tv, slugs, waiting = false) => ({ ok: true, tv, waiting, slugs, names: slugs.map(s => s.toUpperCase()) });
+
+test('phone page: typing searches, a tap picks, and a channel the TV already has cannot be picked', async () => {
+  const page = await phonePage({ slugs: ['xqc'], names: ['xQc'] });
+  try {
+    await page.type('x');
+    assert.equal(page.calls.length, 0, 'one letter is not a search');
+    await page.type(' xq ');
+    assert.equal(page.last().url, 'search?q=xq');
+    const answer = found('xqc', 'xqcfan');
+    Object.assign(answer.channels[0], { followers: 1651907, live: true });
+    answer.channels[1].followers = 1;
+    await page.answer(answer);
+    assert.equal(page.rows().length, 2);
+    assert.match(page.rows()[0].textContent, /1\.7M followers.*LIVE/);
+    assert.match(page.rows()[1].textContent, /XQCFAN.*\b1 follower\b(?!s)/);
+    await page.press(page.rows()[0]);
+    assert.equal(page.el('add').hidden, true, 'the TV already has this one');
+    const picture = page.rows()[1].children[0];
+    await page.press(page.rows()[1]);
+    assert.equal(page.el('add').hidden, false);
+    assert.match(page.el('add').textContent, /\b1\b/);
+    assert.equal(page.rows()[1].children[0], picture, 'a tap redraws the row around the same picture, so it does not load again');
+    await page.press(page.rows()[1]);
+    assert.equal(page.el('add').hidden, true, 'a second tap takes the pick back');
+  } finally { await page.stop(); }
+});
+
+test('phone page: picks are sent together and the page follows what the TV does with them', async () => {
+  const page = await phonePage({ slugs: [], names: [] });
+  try {
+    await page.type('al'); await page.answer(found('alpha')); await page.press(page.rows()[0]);
+    await page.type('be'); await page.answer(found('beta')); await page.press(page.rows()[0]);
+    assert.match(page.el('add').textContent, /\b2\b/, 'a pick survives the next search');
+    await page.press('add');
+    assert.equal(page.last().url, 'restore'); assert.equal(page.last().init.method, 'POST');
+    assert.deepEqual(JSON.parse(page.last().init.body), { kind: 'names', data: ['alpha', 'beta'] });
+    await page.answer({ ok: true });
+    assert.equal(page.el('add').hidden, true, 'nothing more to send until the picks change');
+    await page.tick();
+    assert.equal(page.last().url, 'state');
+    await page.answer(tvSays('idle', [], true));          // the TV has not fetched it yet
+    await page.tick(); await page.answer(tvSays('asking', []));
+    const asking = page.el('msg').textContent;
+    assert.notEqual(asking, '');
+    await page.tick(); await page.answer(tvSays('adding', []));
+    assert.notEqual(page.el('msg').textContent, asking, 'the page shows that the TV has started');
+    await page.tick(); await page.answer(tvSays('idle', ['alpha']));
+    assert.match(page.el('msg').textContent, /\b1\b/, 'how many went through');
+    assert.match(page.el('msg').textContent, /BETA/, 'and which one did not');
+    assert.equal(page.timers.length, 0, 'it stops asking the TV once it knows');
+    assert.match(page.el('add').textContent, /\b1\b/, 'the one left over can be sent again');
+    assert.match(page.el('count').textContent, /\b1\b/, 'the backup section counts the new channel');
+    await page.type('al'); await page.answer(found('alpha')); await page.press(page.rows()[0]);
+    assert.match(page.el('add').textContent, /\b1\b/, 'what was added now counts as on the TV');
+  } finally { await page.stop(); }
+});
+
+test('phone page: an answer for something typed earlier is never shown', async () => {
+  const page = await phonePage({ slugs: [] });
+  try {
+    await page.type('ab');
+    await page.type('abc');
+    assert.equal(page.calls.length, 1, 'one search at a time');
+    await page.answer(found('old'));
+    assert.equal(page.rows().length, 0);
+    assert.equal(page.last().url, 'search?q=abc', 'the newest text is searched next');
+    await page.answer(found('new'));
+    assert.match(page.rows()[0].textContent, /NEW/);
+  } finally { await page.stop(); }
+});
+
+test('phone page: a search that fails says so and the next one still works', async () => {
+  const page = await phonePage({ slugs: [] });
+  try {
+    await page.type('xqc'); await page.answer({ ok: false, error: 'kick 403' }, 502);
+    assert.equal(page.rows().length, 0);
+    assert.notEqual(page.el('hint').textContent, '');
+    await page.type('xqcc'); page.last().fail(); await page.settle();
+    assert.notEqual(page.el('hint').textContent, '');
+    await page.type('xq'); await page.answer(found('xqc'));
+    assert.equal(page.rows().length, 1);
+    assert.equal(page.el('hint').textContent, '');
+  } finally { await page.stop(); }
+});
+
+test('phone page: a pasted list is cleaned up, and names the TV already has are left out', async () => {
+  const page = await phonePage({ slugs: ['xqc'] });
+  try {
+    page.el('names').value = 'https://kick.com/Foo, xqc\n bar;b@d  FOO';
+    await page.press('send');
+    assert.deepEqual(JSON.parse(page.last().init.body), { kind: 'names', data: ['foo', 'bar'] });
+    await page.answer({ ok: true });
+    const sent = page.calls.length;
+    page.el('names').value = 'xqc';
+    await page.press('send');
+    assert.equal(page.calls.length, sent, 'nothing new, nothing sent');
+    assert.notEqual(page.el('msg').textContent, '');
+  } finally { await page.stop(); }
+});
+
+test('phone page: when the TV cannot be reached, the picks stay ready to send again', async () => {
+  const page = await phonePage({ slugs: [] });
+  try {
+    await page.type('al'); await page.answer(found('alpha')); await page.press(page.rows()[0]);
+    await page.press('add');
+    page.last().fail(); await page.settle();
+    assert.notEqual(page.el('msg').textContent, '');
+    assert.equal(page.el('add').hidden, false);
+    assert.equal(page.timers.length, 0, 'nothing was sent, so there is nothing to wait for');
+  } finally { await page.stop(); }
 });
