@@ -174,7 +174,7 @@ function projectChannel(value) {
   });
 }
 function projectVod(value) {
-  return selectFields(value, ['id', 'uuid', 'source', 'duration', 'created_at', 'session_title', 'is_live', 'views', 'thumbnail'], {
+  return selectFields(value, ['id', 'uuid', 'vod_id', 'source', 'duration', 'created_at', 'session_title', 'is_live', 'views', 'thumbnail'], {
     categories: projectCategories,
     // Nested ids anchor resume progress; thumb.src is the fallback poster.
     video: function (video) { return selectFields(video, ['id', 'uuid', 'thumb'], {}); }
@@ -208,6 +208,120 @@ function compactResponse(path, body) {
   try { return JSON.stringify(project(JSON.parse(body))); } catch (e) { return body; }
 }
 
+/* Past videos. On 2026-12-01 Kick stopped filling in `source` on the old
+   /api/v2/channels/<slug>/videos list (every record came back with ""), and its
+   own site moved to two new calls on web.kick.com: a list by channel id with new
+   video ids, and a per-video POST that hands out a playlist URL valid for an hour.
+   The app still asks for the old path. The service answers it in the old shape,
+   built from the new list, so every caller keeps working. Each record gets
+   `vod_id` (the new id, resolved to a playlist by `vodPlayback` at play time).
+   When the old list still has the same recording, its ids, start time and view
+   count are kept. Resume points and watched marks are keyed by those ids, so
+   this keeps them. */
+var VIDEOS_PATH = /^\/api\/v2\/channels\/([^/?#]+)\/videos$/;
+var channelIds = {};             // slug -> Kick channel id; the new list is by id
+var VOD_MATCH_MS = 120000;       // the two lists' start times differ by a few seconds
+function kickTimeOf(iso) {
+  var m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(iso || '');
+  return m ? m[1] + ' ' + m[2] : '';
+}
+function kickTimeMs(str) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(str || '');
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : 0;
+}
+function httpUrl(value) { return typeof value === 'string' && /^https?:\/\//i.test(value.trim()); }
+function parseJson(body) { try { return JSON.parse(body); } catch (e) { return null; } }
+// One record of the new list, in the old list's shape. `legacy` is the same
+// recording from the old list, or null.
+function legacyVodOf(item, legacy) {
+  var startMs = kickTimeMs(item.start_time);
+  var out = {
+    id: legacy && legacy.id != null ? legacy.id : item.id,
+    session_title: typeof item.title === 'string' ? item.title : (legacy && legacy.session_title) || '',
+    // The new list counts seconds; the old one, and the app, milliseconds.
+    duration: typeof item.duration === 'number' ? item.duration * 1000 : (legacy && legacy.duration) || 0,
+    created_at: (legacy && legacy.created_at) || kickTimeOf(item.start_time),
+    is_live: !!item.is_live,
+    views: (legacy && legacy.views) || 0,
+    source: legacy && httpUrl(legacy.source) ? legacy.source.trim() : '',
+    categories: item.category ? [item.category] : (legacy && legacy.categories) || []
+  };
+  if (legacy && legacy.uuid != null) out.uuid = legacy.uuid;
+  if (legacy && legacy.video) out.video = legacy.video;
+  var thumb = item.thumbnail;
+  if (thumb && thumb.src) out.thumbnail = { src: thumb.src, srcset: thumb.srcSet || thumb.srcset || '' };
+  else if (legacy && legacy.thumbnail) out.thumbnail = legacy.thumbnail;
+  // Anything but a public recording (subscriber-only and the like) cannot be
+  // opened by this signed-out app; leaving vod_id out keeps it off the grid.
+  if (typeof item.id === 'string' && (!item.status || item.status === 'public')) out.vod_id = item.id;
+  out._startMs = startMs;
+  return out;
+}
+function mergeVideoLists(items, legacyList) {
+  var used = [], out = [], i, j;
+  for (i = 0; i < items.length; i++) {
+    var item = items[i];
+    if (!item || typeof item !== 'object') continue;
+    var startMs = kickTimeMs(item.start_time), best = -1, bestGap = VOD_MATCH_MS + 1;
+    for (j = 0; startMs && j < legacyList.length; j++) {
+      var gap = Math.abs(kickTimeMs(legacyList[j] && legacyList[j].created_at) - startMs);
+      if (!used[j] && gap < bestGap) { best = j; bestGap = gap; }
+    }
+    if (best !== -1) used[best] = true;
+    out.push(legacyVodOf(item, best === -1 ? null : legacyList[best]));
+  }
+  // An old record that still carries a playable source stays, in case Kick fills
+  // the field in again. The rest are recordings the new list no longer offers.
+  for (j = 0; j < legacyList.length; j++) {
+    var old = legacyList[j];
+    if (!used[j] && old && httpUrl(old.source)) {
+      old._startMs = kickTimeMs(old.created_at);
+      out.push(old);
+    }
+  }
+  out.sort(function (a, b) { return (b._startMs || 0) - (a._startMs || 0); });   // newest first, as before
+  for (i = 0; i < out.length; i++) delete out[i]._startMs;
+  return out;
+}
+function channelVideos(path, slug, respond) {
+  var legacy = null, legacyStatus = 0, legacyBody = '', legacyErr = null, latest = null, waiting = 2;
+  function done() {
+    if (--waiting) return;
+    var list = Array.isArray(legacy) ? legacy : [];
+    if (latest) { respond(null, 200, JSON.stringify(mergeVideoLists(latest, list))); return; }
+    // The new list was unreachable: say what the old one said, unchanged.
+    if (legacyErr) respond(legacyErr); else respond(null, legacyStatus, legacyBody);
+  }
+  function fetchLatest(id) {
+    kickGet('/api/v1/channels/' + id + '/videos', function (err, status, body) {
+      var data = !err && status === 200 ? parseJson(body) : null;
+      if (data && Array.isArray(data.data)) latest = data.data;
+      done();
+    }, null, 'web.kick.com');
+  }
+  // The channel id comes from the old list itself, or from a channel lookup when
+  // that list is empty. Once known it is kept, so later lists fetch both at once.
+  function lookUpId() {
+    var fromList = list0() && list0().channel_id;
+    if (validChannelId(fromList)) { channelIds[slug] = fromList; fetchLatest(fromList); return; }
+    if (legacyStatus === 404) { done(); return; }
+    kickGet('/api/v2/channels/' + slug, function (err, status, body) {
+      var channel = !err && status === 200 ? parseJson(body) : null;
+      if (channel && validChannelId(channel.id)) { channelIds[slug] = channel.id; fetchLatest(channel.id); } else done();
+    });
+  }
+  function list0() { return Array.isArray(legacy) ? legacy[0] : null; }
+  var known = channelIds[slug];
+  kickGet(path, function (err, status, body) {
+    legacyErr = err; legacyStatus = status; legacyBody = body;
+    legacy = !err && status === 200 ? parseJson(body) : null;
+    if (!known) lookUpId();      // settles the second half, now or later
+    done();
+  });
+  if (known) fetchLatest(known);
+}
+function validChannelId(id) { return typeof id === 'number' && id > 0 && Math.floor(id) === id && id <= 9007199254740991; }
+
 // The app calls this over the Luna bus with a kick.com path, either a channel
 // lookup (/api/v2/channels/name) or the live directory (/stream/livestreams/...).
 service.register('fetch', function (message) {
@@ -219,19 +333,78 @@ service.register('fetch', function (message) {
     message.respond({ ok: false, error: 'bad path' });
     return;
   }
-  kickGet(path, function (err, status, body) {
+  function reply(err, status, body) {
     if (err) message.respond({ ok: false, error: err });
     else message.respond({ ok: true, status: status,
       body: message.payload.compact === true && status === 200 ? compactResponse(path, body) : body });
+  }
+  var videos = VIDEOS_PATH.exec(path);
+  if (videos) channelVideos(path, videos[1], reply);
+  else kickGet(path, reply);
+});
+
+/* A past video's playlist, fetched fresh for each start and reconnect: the URL
+   Kick hands out stops working after an hour. Kick wants the same request body
+   its own player sends (a bare body gets a 400). The top playlist lives on
+   web.kick.com, which does not allow other sites to read it from a web page, so
+   it is fetched here and sent back as text. The quality playlists and video
+   segments it points to are on CDNs that allow any site. */
+var VOD_DEVICE_ID = randomUuid();
+function randomUuid() {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+    var n = Math.floor(Math.random() * 16);
+    return (c === 'x' ? n : (n & 3) | 8).toString(16);
   });
+}
+function vodPlaybackBody(id, slug) {
+  return JSON.stringify({
+    video_player: {
+      player: { player_name: 'web', player_version: 'web_5d072d3d', player_software: 'IVS Player', player_software_version: '1.56.2' },
+      mux_sdk: { sdk_available: false }, pal_sdk: { sdk_available: false }, datazoom_sdk: { sdk_available: false },
+      google_ads_sdk: { sdk_available: false }, ima_sdk: { sdk_available: false }
+    },
+    video_session: { page_type: 'video', player_remote_played: false, enable_sampling: false,
+      url_path: (slug ? slug + '/videos/' : 'videos/') + id, autoplay_behaviour: 'click', play_muted: false, viewer_connection_type: '' },
+    user_session: { session_id: randomUuid(), player_device_id: VOD_DEVICE_ID, browser_lang: 'en', non_personalised_ads: false, gdpr: 0 }
+  });
+}
+// Every URI in a playlist made absolute, so it still resolves once the app
+// loads the text from somewhere other than its original address.
+function absolutePlaylist(text, base) {
+  var origin = /^(https?:\/\/[^/]+)/i.exec(base)[1], dir = base.split('?')[0].replace(/[^/]*$/, '');
+  function abs(uri) { return /^[a-z][a-z0-9+.-]*:/i.test(uri) ? uri : uri.charAt(0) === '/' ? origin + uri : dir + uri; }
+  return text.split(/\r?\n/).map(function (line) {
+    var t = line.trim();
+    if (!t) return line;
+    if (t.charAt(0) !== '#') return abs(t);
+    return line.replace(/URI="([^"]*)"/g, function (m, uri) { return 'URI="' + abs(uri) + '"'; });
+  }).join('\n');
+}
+service.register('vodPlayback', function (message) {
+  var id = message.payload && message.payload.id, slug = message.payload && message.payload.slug;
+  if (typeof id !== 'string' || !/^[0-9A-Za-z-]{8,64}$/.test(id)) { message.respond({ ok: false, error: 'bad video id' }); return; }
+  if (typeof slug !== 'string' || !/^[0-9A-Za-z_-]{1,64}$/.test(slug)) slug = '';
+  kickGet('/api/v1/stream/' + id + '/playback', function (err, status, body) {
+    if (err || status !== 200) { message.respond({ ok: !err, status: status, error: err || undefined, body: body }); return; }
+    var data = parseJson(body), url = data && data.playback_url && data.playback_url.vod;
+    if (!httpUrl(url)) { message.respond({ ok: true, status: 404, body: body }); return; }
+    url = url.trim();
+    var m = /^https:\/\/([a-z0-9.-]+\.kick\.com)(\/[\x21-\x7e]*)$/i.exec(url);
+    // Anywhere but Kick: no TLS disguise needed, so let the player load it itself.
+    if (!m) { message.respond({ ok: true, status: 200, body: JSON.stringify({ url: url }) }); return; }
+    kickGet(m[2], function (err2, status2, text) {
+      if (err2 || status2 !== 200 || !/^\s*#EXTM3U/.test(text || '')) {
+        message.respond({ ok: !err2, status: err2 ? undefined : (status2 === 200 ? 502 : status2), error: err2 || undefined });
+        return;
+      }
+      message.respond({ ok: true, status: 200, body: JSON.stringify({ url: url, manifest: absolutePlaylist(text, url) }) });
+    }, null, m[1]);
+  }, vodPlaybackBody(id, slug));
 });
 
 // Kick rotates chat credentials independently of app releases. Ask for the
 // current channel's public descriptor on each connection, including retries.
-var CHAT_CLIENT_ID = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
-  var n = Math.floor(Math.random() * 16);
-  return (c === 'x' ? n : (n & 3) | 8).toString(16);
-});
+var CHAT_CLIENT_ID = randomUuid();
 service.register('chatConnection', function (message) {
   var id = message.payload && message.payload.channelId;
   if (typeof id !== 'number' || !isFinite(id) || id <= 0 || Math.floor(id) !== id || id > 9007199254740991) {

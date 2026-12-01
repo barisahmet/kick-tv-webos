@@ -127,15 +127,145 @@ test('directory and category projections preserve wrappers and image descriptor 
   assert.deepEqual(stringImage, { data: [{ thumbnail: '/image.jpg', categories: null, channel: null }] });
 });
 
+// Answers one request and returns the reply list of the Luna call it belongs to.
+function answer(h, request, value, status = 200) {
+  h.response(request, typeof value === 'string' ? value : JSON.stringify(value), status).emit('end');
+}
 test('VOD projection preserves playback validation, nested identity, progress matching and poster fallbacks', () => {
-  const h = harness();
   for (const payload of [[vod], { data: [vod], next_cursor: 9 }]) {
-    const result = h.fetch('/api/v2/channels/channel/videos', payload);
+    const h = harness();
+    // Old list first; it names no channel id, so the channel is looked up. When
+    // that fails the old list is passed on as it was, projected.
+    const pending = h.begin({ path: '/api/v2/channels/channel/videos', compact: true });
+    answer(h, pending.request, payload);
+    assert.equal(h.requests[1].options.path, '/api/v2/channels/channel');
+    answer(h, h.requests[1], { message: 'nope' }, 500);
+    const result = JSON.parse(pending.replies[0].body);
     const projected = Array.isArray(result) ? result[0] : result.data[0];
     parity(vod, projected, ['id', 'uuid', 'source', 'duration', 'created_at', 'session_title', 'is_live', 'views', 'thumbnail', 'categories.0.name', 'categories.0.slug', 'video.id', 'video.uuid', 'video.thumb']);
     assert.equal(projected.unused, undefined); assert.equal(projected.video.unused, undefined);
     assert.equal(Array.isArray(result), Array.isArray(payload));
   }
+});
+
+// Kick's list since 2026-12-01 (web.kick.com, by channel id): no URL, new ids,
+// duration in seconds, start time a few seconds before the old created_at.
+const newVod = (id, start, extra = {}) => ({ id, start_time: start, duration: 3600, title: 'New ' + id, is_live: false, status: 'public',
+  thumbnail: { src: 'https://web.kick.com/api/v1/videos/' + id + '/thumbnails/1.jpeg?cwt=x', srcSet: '' }, category: { id: 1, name: 'Chess', slug: 'chess' },
+  viewer_count: 5, unused: 'omit', ...extra });
+const oldVod = (n, created, extra = {}) => ({ id: n, channel_id: 77, created_at: created, source: '', duration: 3600000, session_title: 'Old ' + n,
+  is_live: false, views: 100 + n, thumbnail: image, categories: [category], video: { id: 1000 + n, uuid: 'legacy-' + n, thumb: image }, ...extra });
+
+test('past videos: the new list is served in the old shape, keeping old ids where the recording matches', () => {
+  const h = harness();
+  const pending = h.begin({ path: '/api/v2/channels/channel/videos', compact: true });
+  answer(h, pending.request, [
+    oldVod(1, '2026-11-30 21:42:59'),
+    oldVod(2, '2026-11-01 10:00:00'),                                                       // pruned: not in the new list
+    oldVod(3, '2026-10-01 10:00:00', { source: 'https://stream.test/old.m3u8' })          // still has a URL: kept
+  ]);
+  const latest = h.requests[1];
+  assert.equal(latest.options.host, 'web.kick.com');
+  assert.equal(latest.options.path, '/api/v1/channels/77/videos');
+  assert.equal(latest.options.ecdhCurve, 'X25519:prime256v1:secp384r1');
+  answer(h, latest, { data: [
+    newVod('01aaaaaa-0000-7000-8000-000000000002', '2026-08-22T23:55:14Z'),                 // older, listed second
+    newVod('01aaaaaa-0000-7000-8000-000000000001', '2026-11-30T21:42:54Z'),
+    newVod('01aaaaaa-0000-7000-8000-000000000003', '2026-11-29T10:00:00Z', { status: 'subscribers' })
+  ], message: 'Success' });
+  const list = JSON.parse(pending.replies[0].body);
+  assert.deepEqual(list.map(v => v.session_title), ['New 01aaaaaa-0000-7000-8000-000000000001', 'New 01aaaaaa-0000-7000-8000-000000000003', 'Old 3', 'New 01aaaaaa-0000-7000-8000-000000000002']);
+  const [matched, gated, kept, unmatched] = list;
+  // Matched: the old ids, start and views stay (progress is keyed by them); the rest is new.
+  assert.equal(matched.vod_id, '01aaaaaa-0000-7000-8000-000000000001');
+  assert.deepEqual(matched.video, { id: 1001, uuid: 'legacy-1', thumb: image });
+  assert.equal(matched.id, 1); assert.equal(matched.created_at, '2026-11-30 21:42:59'); assert.equal(matched.views, 101);
+  assert.equal(matched.duration, 3600000); assert.equal(matched.source, '');
+  assert.deepEqual(matched.thumbnail, { src: 'https://web.kick.com/api/v1/videos/01aaaaaa-0000-7000-8000-000000000001/thumbnails/1.jpeg?cwt=x', srcset: '' });
+  assert.deepEqual(matched.categories, [{ id: 1, name: 'Chess', slug: 'chess' }]);
+  assert.equal(matched.unused, undefined);
+  // Not public: listed, but nothing to play it with.
+  assert.equal(gated.vod_id, undefined);
+  // Only in the new list: its own id and start time.
+  assert.equal(unmatched.id, '01aaaaaa-0000-7000-8000-000000000002'); assert.equal(unmatched.video, undefined);
+  assert.equal(unmatched.created_at, '2026-08-22 23:55:14'); assert.equal(unmatched.vod_id, unmatched.id);
+  assert.equal(kept.source, 'https://stream.test/old.m3u8'); assert.equal(kept.vod_id, undefined);
+
+  // The channel id is remembered: next time both lists are asked for at once.
+  const again = h.begin({ path: '/api/v2/channels/channel/videos', compact: true });
+  assert.equal(h.requests.length, 4);
+  assert.equal(h.requests[3].options.path, '/api/v1/channels/77/videos');
+  answer(h, h.requests[3], { data: [newVod('01aaaaaa-0000-7000-8000-000000000001', '2026-11-30T21:42:54Z')] });
+  assert.equal(again.replies.length, 0);
+  answer(h, h.requests[2], [oldVod(1, '2026-11-30 21:42:59')]);
+  assert.equal(JSON.parse(again.replies[0].body)[0].video.uuid, 'legacy-1');
+});
+
+test('past videos: an empty old list looks the channel up; a missing channel stays a 404', () => {
+  const h = harness();
+  const pending = h.begin({ path: '/api/v2/channels/fresh/videos', compact: true });
+  answer(h, pending.request, []);
+  assert.equal(h.requests[1].options.path, '/api/v2/channels/fresh');
+  answer(h, h.requests[1], { ...channel, id: 501 });
+  assert.equal(h.requests[2].options.path, '/api/v1/channels/501/videos');
+  answer(h, h.requests[2], { data: [newVod('01bbbbbb-0000-7000-8000-000000000001', '2026-12-01T09:00:00Z', { is_live: true, duration: 0 })] });
+  const [live] = JSON.parse(pending.replies[0].body);
+  assert.equal(live.is_live, true); assert.equal(live.duration, 0); assert.equal(live.vod_id, '01bbbbbb-0000-7000-8000-000000000001');
+
+  const missing = h.begin({ path: '/api/v2/channels/gone/videos', compact: true });
+  const before = h.requests.length;
+  answer(h, missing.request, { message: 'Channel not found.' }, 404);
+  assert.equal(h.requests.length, before);
+  assert.equal(missing.replies[0].status, 404);
+
+  const offline = h.begin({ path: '/api/v2/channels/down/videos', compact: true });
+  offline.request.req.emit('error', Error('ECONNRESET'));
+  answer(h, h.requests[h.requests.length - 1], { message: 'nope' }, 503);
+  assert.equal(offline.replies[0].ok, false); assert.equal(offline.replies[0].error, 'ECONNRESET');
+});
+
+test('vodPlayback: asks Kick like its own player, then returns the playlist text with absolute URIs', () => {
+  const h = harness(), replies = [];
+  h.handlers.vodPlayback({ payload: { id: '01aaaaaa-0000-7000-8000-000000000001', slug: 'channel' }, respond: r => replies.push(r) });
+  const post = h.requests[0];
+  assert.equal(post.options.method, 'POST');
+  assert.equal(post.options.host, 'web.kick.com');
+  assert.equal(post.options.path, '/api/v1/stream/01aaaaaa-0000-7000-8000-000000000001/playback');
+  assert.equal(post.options.ecdhCurve, 'X25519:prime256v1:secp384r1');
+  const body = JSON.parse(post.req.body);
+  assert.equal(body.video_player.player.player_name, 'web');
+  assert.equal(body.video_session.url_path, 'channel/videos/01aaaaaa-0000-7000-8000-000000000001');
+  assert.match(body.user_session.session_id, /^[0-9a-f-]{36}$/);
+  const vodUrl = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=abc';
+  answer(h, post, { playback_url: { vod: vodUrl, live: 'https://live.test/x.m3u8' } });
+  const get = h.requests[1];
+  assert.equal(get.options.host, 'web.kick.com'); assert.equal(get.options.path, '/api/v1/stream/manifest.m3u8?init=abc');
+  answer(h, get, '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,URI="subs/en.m3u8",GROUP-ID="s"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://cdn.test/1080.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\n/abs/720.m3u8\n');
+  assert.equal(replies[0].status, 200);
+  const result = JSON.parse(replies[0].body);
+  assert.equal(result.url, vodUrl);
+  assert.equal(result.manifest, '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,URI="https://web.kick.com/api/v1/stream/subs/en.m3u8",GROUP-ID="s"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://cdn.test/1080.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhttps://web.kick.com/abs/720.m3u8\n');
+});
+
+test('vodPlayback: bad ids, Kick refusals and non-playlists all answer as failures', () => {
+  const h = harness(), call = payload => { const r = []; h.handlers.vodPlayback({ payload, respond: v => r.push(v) }); return r; };
+  for (const id of [undefined, 5, '../../x', 'short', 'a'.repeat(65)]) assert.equal(call({ id })[0].error, 'bad video id');
+  assert.equal(h.requests.length, 0);
+  const id = '01aaaaaa-0000-7000-8000-000000000001';
+  const refused = call({ id, slug: 'bad slug/' });
+  assert.equal(JSON.parse(h.requests[0].req.body).video_session.url_path, 'videos/' + id);
+  answer(h, h.requests[0], { data: { type: 'Bad Request' } }, 400);
+  assert.equal(refused[0].status, 400);
+  const noUrl = call({ id }); answer(h, h.requests[1], { playback_url: { vod: '' } });
+  assert.equal(noUrl[0].status, 404);
+  const notPlaylist = call({ id }); answer(h, h.requests[2], { playback_url: { vod: 'https://web.kick.com/m.m3u8' } });
+  answer(h, h.requests[3], '<html>challenge</html>');
+  assert.equal(notPlaylist[0].status, 502);
+  // A URL off Kick's domain is handed over for the player to load directly.
+  const elsewhere = call({ id }); answer(h, h.requests[4], { playback_url: { vod: 'https://cdn.test/m.m3u8' } });
+  assert.deepEqual(JSON.parse(elsewhere[0].body), { url: 'https://cdn.test/m.m3u8' });
+  assert.equal(h.requests.length, 5);
 });
 
 test('search preserves channel suggestions and category search in the same response', () => {

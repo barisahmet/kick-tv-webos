@@ -476,15 +476,18 @@ function rememberVodCatalogue() {
 }
 var VOD_COLS = 4;
 function setVodStatus(msg) { document.getElementById('vods-status').textContent = msg || ''; }
-// Kick includes subscriber/gated recordings in the public list but with an
-// empty source. They cannot be opened by this unauthenticated TV app, so do not
-// render a card that appears actionable and then does nothing.
+// A recording plays from either a direct `source` URL (Kick's old list) or a
+// `vod_id`, which the service turns into a fresh playlist at play time (Kick's
+// list since 2026-12-01, see vodPlayback in service.js). Subscriber-only and other
+// gated recordings have neither. This signed-out TV app cannot open them, so do
+// not render a card that appears actionable and then does nothing.
 function playableVod(v) {
-  if (!v || typeof v.source !== 'string') return false;
-  var source = v.source.trim();
-  if (!/^https?:\/\//i.test(source)) return false;
-  v.source = source;
-  return true;
+  if (!v) return false;
+  if (typeof v.source === 'string') {
+    var source = v.source.trim();
+    if (/^https?:\/\//i.test(source)) { v.source = source; return true; }
+  }
+  return typeof v.vod_id === 'string' && /^[0-9A-Za-z-]{8,64}$/.test(v.vod_id);
 }
 // Watched state and progress fraction for a recording, from the progress store.
 function vodWatchedInfo(slug, v, items) {
@@ -590,7 +593,7 @@ function openVods(slug) {
 // The fields the app keeps from one of Kick's /videos records.
 function vodEntryOf(src) {
   return { id: src.id, uuid: src.uuid, video: src.video ? { id: src.video.id, uuid: src.video.uuid, thumb: src.video.thumb } : null,
-    source: src.source, session_title: src.session_title || '', duration: src.duration || 0, views: src.views || 0,
+    source: src.source, vod_id: src.vod_id, session_title: src.session_title || '', duration: src.duration || 0, views: src.views || 0,
     thumbnail: src.thumbnail || null, categories: src.categories && src.categories[0] ? [{ name: src.categories[0].name || '', slug: src.categories[0].slug || '' }] : [],
     created_at: src.created_at || '', is_live: !!src.is_live };
 }
@@ -720,7 +723,7 @@ function vodActivate() {
   if (vods.gridIdx >= vods.list.length) { if (vods.error) loadVods(false); return; }
   rememberVodCatalogue();
   var v = vods.list[vods.gridIdx];
-  if (v && v.source) {
+  if (playableVod(v)) {
     vods.open = false;
     document.getElementById('vods').className = 'hidden';
     // Capture this exact list as the auto-advance queue. The global VOD browser
@@ -751,7 +754,7 @@ function playVod(v, queue, queueIndex, slug, opts) {
   // A running stream's recording lists no duration; it is as long as the stream so far.
   if (liveRewind && !knownDuration && opts.recStartMs) knownDuration = Math.max(0, (Date.now() - opts.recStartMs) / 1000);
   vodProgressLastWrite = 0;
-  state.vod = { slug: vodSlug, source: v.source,
+  state.vod = { slug: vodSlug, source: v.source, vodId: v.vod_id || '',
                 title: v.session_title || 'Past video',
                 name: (state.channels[vodSlug] && state.channels[vodSlug].name) || vodSlug,
                 queue: playQueue, queueIndex: playIndex,
@@ -879,7 +882,34 @@ function vodNextKey(k) {
   else if (k === KEY.LEFT || k === KEY.RIGHT) { vodNext.focus = k === KEY.LEFT ? 0 : 1; applyVodNextFocus(); }
   else if (k === KEY.OK) { if (vodNext.focus === 0) playVodNext(); else dismissVodNext(); }
 }
+// A recording without a direct URL gets a fresh playlist from the service on
+// every start and reconnect (Kick's playlist URLs expire after an hour). The
+// service sends the playlist text, which plays from a blob: URL; see vodPlayback
+// in service.js for why the app cannot load Kick's URL itself.
+var vodPlaylist = { seq: 0, blobUrl: null };
+function vodPlaylistUrl(data) {
+  if (data && typeof data.manifest === 'string' && /^\s*#EXTM3U/.test(data.manifest) && window.Hls && Hls.isSupported()) {
+    if (vodPlaylist.blobUrl) { try { URL.revokeObjectURL(vodPlaylist.blobUrl); } catch (e) {} }
+    vodPlaylist.blobUrl = URL.createObjectURL(new Blob([data.manifest], { type: 'application/vnd.apple.mpegurl' }));
+    return vodPlaylist.blobUrl;
+  }
+  return data && typeof data.url === 'string' && /^https?:\/\//i.test(data.url) ? data.url : null;
+}
+function resolveVodPlaylist(vod) {
+  cancelVodNext();
+  if (state.hls) { try { state.hls.destroy(); } catch (e) {} state.hls = null; }
+  setPosterStill(vod.poster);     // the still shows while the playlist is fetched
+  var seq = ++vodPlaylist.seq;
+  serviceRequest('vodPlayback', { id: vod.vodId, slug: vod.slug }, function (err, data) {
+    if (seq !== vodPlaylist.seq || state.vod !== vod) return;     // left, or a newer start
+    var url = !err && vodPlaylistUrl(data);
+    if (url) attachVod(url);
+    else reloadVod();             // bounded: reloadVod gives up after a few tries
+  });
+}
 function attachVod(source) {
+  if (!/^(https?|blob):/i.test(source || '') && state.vod && state.vod.vodId) { resolveVodPlaylist(state.vod); return; }
+  vodPlaylist.seq++;              // a direct start overrides one still being resolved
   cancelVodNext();
   var video = document.getElementById('video');
   if (state.hls) { try { state.hls.destroy(); } catch (e) {} state.hls = null; }
