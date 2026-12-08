@@ -9,21 +9,15 @@ var BACKUP_POLL_MS = 2000;
 var BACKUP_SKIP_KEYS = { 'kicktv.channelcache': true, 'kicktv.lastplay': true };
 var backup = { open: false, token: '', timer: null, url: '', inbox: null, choice: 0, choices: [], busy: false, starting: false, stale: false, importJob: null, retryNames: [] };
 
+// The service's share methods (see platform.js for how it is reached). cb(null,
+// answer) when the service says ok, else cb(error).
 function lunaCall(method, params, cb) {
-  var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
-  if (!Bridge) { cb('nobridge'); return; }
-  var bridge, done = false;
-  try { bridge = new Bridge(); } catch (e) { cb('nobridge'); return; }
-  var timer = setTimeout(function () { if (!done) { done = true; cb('timeout'); } }, 8000);
-  bridge.onservicecallback = function (msg) {
-    if (done) return;
-    done = true; clearTimeout(timer);
+  Platform.call(method, params || {}, 8000, function (err, msg) {
+    if (err) { cb(err); return; }
     var r = null;
     try { r = JSON.parse(msg); } catch (e) {}
     if (r && r.ok) cb(null, r); else cb((r && r.error) || 'service');
-  };
-  try { bridge.call('luna://com.barisahmet.kicktv.service/' + method, JSON.stringify(params || {})); }
-  catch (e) { if (!done) { done = true; clearTimeout(timer); cb('callfail'); } }
+  });
 }
 function backupToken() {
   var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', out = '';

@@ -11,9 +11,8 @@
 
 var PLAYER_REFRESH_MS = 30000; // how often we refresh the list while a stream plays
 
-var KEY = { LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, OK: 13, BACK: 461,
-            RED: 403, GREEN: 404, YELLOW: 405, BLUE: 406,
-            PLAY: 415, PAUSE: 19, STOP: 413, REW: 412, FF: 417, N0: 48 };
+// The remote's key codes. They differ between LG and Samsung (see platform.js).
+var KEY = Platform.keys;
 
 var state = {
   mode: 'player',        // which screen is showing: player, add, or confirm

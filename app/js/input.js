@@ -188,6 +188,7 @@ document.addEventListener('keydown', function (e) {
   // Transport keys mean the same thing whether or not the list is open.
   if (k === KEY.PAUSE) { try { video.pause(); } catch (e2) {} return; }
   if (k === KEY.PLAY) { playVideo(video); return; }
+  if (k === KEY.PLAYPAUSE) { if (video.paused) playVideo(video); else { try { video.pause(); } catch (e3) {} } return; }
   if (k === KEY.STOP) { if (state.vod) exitVod(); else armOrExit(); return; }
   if (state.sidebarOpen) {
     resetIdle();

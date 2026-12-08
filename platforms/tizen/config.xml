@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Kick TV for Samsung (Tizen) TVs: the same app as the LG build (com.barisahmet.kicktv
+     there), packed with this file instead of appinfo.json. platforms/tizen/build.sh
+     stages it next to the app's files. Samsung wants a 10-character package id; the
+     service's id must stay <package>.KickService (platform.js launches it by that). -->
+<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets"
+        id="https://github.com/barisahmet/kick-tv-webos" version="1.0.0" viewmodes="maximized">
+  <tizen:application id="brsKickTV1.KickTV" package="brsKickTV1" required_version="3.0"/>
+  <tizen:profile name="tv-samsung"/>
+  <name>Kick TV</name>
+  <description>Unofficial Kick client: followed channels with direct HLS playback</description>
+  <author href="https://github.com/barisahmet/kick-tv-webos">Ahmet Baris</author>
+  <content src="index.html"/>
+  <icon src="largeIcon.png"/>
+  <access origin="*" subdomains="true"/>
+  <feature name="http://tizen.org/feature/screen.size.all"/>
+  <feature name="http://tizen.org/feature/web.service"/>
+  <tizen:privilege name="http://tizen.org/privilege/internet"/>
+  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+  <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
+  <tizen:privilege name="http://developer.samsung.com/privilege/network.public"/>
+  <tizen:setting screen-orientation="landscape" context-menu="disable" background-support="disable"
+                 encryption="disable" install-location="auto" hwkey-event="enable"/>
+  <tizen:service id="brsKickTV1.KickService">
+    <tizen:content src="service/index.js"/>
+    <tizen:name>KickService</tizen:name>
+    <tizen:description>Fetches Kick's API for the Kick TV app</tizen:description>
+  </tizen:service>
+</widget>

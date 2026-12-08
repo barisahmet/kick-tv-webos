@@ -1,29 +1,16 @@
 'use strict';
 /* Talking to Kick */
+// The background service (Luna on LG, a local web service on Samsung; see
+// platform.js). cb(null, data) with Kick's parsed answer, or cb(error).
 function serviceRequest(method, payload, cb) {
-  var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
-  if (!Bridge) { cb('nobridge'); return; }
-  var bridge, done = false;
-  try { bridge = new Bridge(); } catch (e) { cb('nobridge'); return; }
-  var timer = setTimeout(function () { if (!done) { done = true; cb('timeout'); } }, 12000);
-  bridge.onservicecallback = function (msg) {
-    if (done) return;
-    done = true; clearTimeout(timer);
+  return Platform.call(method, payload, 12000, function (err, msg) {
+    if (err) { cb(err); return; }
     try {
       var r = JSON.parse(msg);
       if (r.ok && r.status === 200) cb(null, JSON.parse(r.body));
       else cb(r.status || r.error || 'service');
     } catch (e) { cb('parse'); }
-  };
-  try {
-    bridge.call('luna://com.barisahmet.kicktv.service/' + method, JSON.stringify(payload));
-  } catch (e) {
-    if (!done) { done = true; clearTimeout(timer); cb('callfail'); }
-  }
-  return function () {
-    done = true; clearTimeout(timer);
-    if (bridge.cancel) { try { bridge.cancel(); } catch (e) {} }
-  };
+  });
 }
 function serviceTransport(path, cb, options) {
   return serviceRequest('fetch', { path: path, compact: !(options && options.compact === false) }, cb);

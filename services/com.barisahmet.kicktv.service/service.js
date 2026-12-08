@@ -12,11 +12,17 @@
   webOS 22 TV: the default handshake gets a 403, the Chrome style handshake gets
   a 200. Please leave the ciphers and ecdhCurve settings in place. TVs that lack
   one of the curves get the nearest list they do support (see CURVE_CHOICES).
+
+  The same file runs on Samsung (Tizen) TVs. Nothing here depends on the TV
+  except how the app reaches the methods: on LG over the Luna bus (registered at
+  the end of this file), on Samsung through platforms/tizen/service/index.js,
+  which serves the same methods over HTTP on the TV's loopback address.
 */
-var Service = require('webos-service');
 var https = require('https');
 
-var service = new Service('com.barisahmet.kicktv.service');
+// Every method the app can call, by name: handler({ payload, respond }).
+var handlers = {};
+var service = { register: function (name, fn) { handlers[name] = fn; } };
 
 var UA = 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 ' +
          '(KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36';
@@ -892,3 +898,12 @@ service.register('shareStop', function (message) {
   stopShare();
   message.respond({ ok: true });
 });
+
+// LG: hand every method to the Luna bus. Samsung has no webos-service: there the
+// Tizen wrapper sets KICKTV_HOST before requiring this file and serves `handlers`.
+if (process.env.KICKTV_HOST !== 'tizen') {
+  var Service = require('webos-service');
+  var luna = new Service('com.barisahmet.kicktv.service');
+  Object.keys(handlers).forEach(function (name) { luna.register(name, handlers[name]); });
+}
+if (typeof module !== 'undefined' && module.exports) module.exports = { handlers: handlers };

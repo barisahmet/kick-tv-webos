@@ -582,7 +582,7 @@ function openVodsForContext() {
     if (item && (item.type === 'chan' || item.type === 'temp')) openVods(item.slug);
   }
 }
-function exitApp() { try { window.close(); } catch (e) {} }
+function exitApp() { Platform.exit(); }
 function armOrExit() {
   if (state.quitArmed) { exitApp(); return; }
   state.quitArmed = true;

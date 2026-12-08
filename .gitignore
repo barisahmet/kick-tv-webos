@@ -3,6 +3,8 @@
 
 # Built packages
 *.ipk
+*.wgt
+dist/
 
 # Node
 node_modules/
