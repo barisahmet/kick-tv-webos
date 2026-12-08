@@ -175,6 +175,10 @@ document.addEventListener('keydown', function (e) {
     if (isChUp(k)) { chpopMove(-1); return; }          // channel up/down surf the live list
     if (isChDown(k)) { chpopMove(1); return; }
   }
+  if (k === KEY.OK && !state.sidebarOpen && watchDelaySeconds(video) > LIVE_EDGE_SLACK_SEC) {
+    goLive();
+    return;
+  }
   // With the list open, OK belongs to the highlighted row, never to an alert.
   if (k === KEY.OK && state.notifyCurrent && !state.vod && !state.sidebarOpen) { activateNotify(); return; }
   // Rewind/fast-forward: a past video seeks; live rewinds along the stream's

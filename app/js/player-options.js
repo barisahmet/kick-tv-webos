@@ -324,9 +324,13 @@ function goLive() {
   if (state.vod && state.vod.liveRewind) { exitVod(); return; }   // exitVod plays vodReturn
   if (!state.current) return;
   var video = document.getElementById('video');
-  var range = liveSeekRange(video);
+  var ranges = video.seekable, last = ranges.length - 1;
+  var range = last >= 0 ? { start: ranges.start(last), end: ranges.end(last) } : null;
   PB.userSeekUntil = Date.now() + 8000;
-  if (range) { try { video.currentTime = liveTarget(video, range); } catch (e) {} }
+  var target = range ? liveTarget(video, range) : state.hls && state.hls.liveSyncPosition;
+  if (typeof target === 'number' && isFinite(target) && target > 0) {
+    try { video.currentTime = target; } catch (e) {}
+  }
   playVideo(video);
   if (liveBarVisible()) drawLiveBar();
 }
@@ -606,3 +610,44 @@ function firstLivePinned(slug) {
   return null;
 }
 
+
+function watchStatus(video) {
+  if (video.error || video.ended) return video.error ? 'Playback error' : 'Ended';
+  if (video.readyState < 2 || video.seeking || (!state.vod && PB.reloading)) return 'Buffering';
+  if (video.paused) return 'Paused';
+  if (video.readyState < 3) return 'Buffering';
+  if (state.vod) return state.vod.liveRewind ? 'Rewound live stream' : 'Recording';
+  var behind = watchDelaySeconds(video);
+  if (!isFinite(behind)) return 'Checking live status';
+  return behind <= LIVE_EDGE_SLACK_SEC ? 'Live' : Math.round(behind) + 's behind';
+}
+function watchDelaySeconds(video) {
+  if (!state.current || state.vod || PB.reloading || video.paused || video.ended || video.error ||
+      video.seeking || video.readyState < 3 || !(video.currentTime > 0)) return NaN;
+  var sync = state.hls && state.hls.liveSyncPosition;
+  var ranges = video.seekable;
+  if (!(typeof sync === 'number' && isFinite(sync) && sync > 0)) {
+    if (!ranges || !ranges.length) return NaN;
+    sync = ranges.end(ranges.length - 1);
+  }
+  return sync > 0 && isFinite(sync) ? Math.max(0, sync - video.currentTime) : NaN;
+}
+function startWatchStatus() {
+  var badge = document.getElementById('watch-status'), video = document.getElementById('video');
+  function draw() {
+    if (document.hidden || (!state.current && !state.vod)) { badge.className = 'hidden'; return; }
+    var status = watchStatus(video);
+    var height = video.readyState >= 2 && !video.error ? video.videoHeight : 0;
+    var text = status + (height ? ' · ' + height + 'p' : '');
+    if (badge.textContent !== text) {
+      badge.textContent = text;
+      badge.setAttribute('data-live', String(status === 'Live'));
+    }
+    badge.className = '';
+  }
+  ['playing', 'waiting', 'pause', 'seeking', 'seeked', 'resize', 'emptied', 'error', 'ended'].forEach(function (event) {
+    video.addEventListener(event, draw);
+  });
+  setInterval(draw, 1000);
+  draw();
+}

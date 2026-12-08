@@ -1664,3 +1664,14 @@ html.hidecursor, html.hidecursor * { cursor: none !important; }
 #vod-next-actions button, #raid-next-actions button { font: inherit; font-size: 24px; color: #eee; background: #292d32; border: 2px solid transparent; border-radius: 8px; padding: 12px 24px; margin-right: 12px; cursor: pointer; }
 #vod-next-actions button.focused, #vod-next-actions button:hover,
 #raid-next-actions button.focused, #raid-next-actions button:hover { border-color: #53fc18; }
+
+#watch-status {
+  position: absolute; top: 22px; right: 30px; z-index: 4; pointer-events: none;
+  padding: 7px 15px; border-radius: 8px; background: rgba(12,14,16,.82);
+  color: #fff; font-size: 22px; line-height: 1.4; font-weight: 600;
+}
+#watch-status[data-live="true"]::before {
+  content: ''; display: inline-block; width: 10px; height: 10px;
+  margin-right: 8px; border-radius: 50%; background: #51fc19;
+}
+#ov-live { display: none !important; }
