@@ -1,7 +1,7 @@
-# Kick TV (Unofficial) for LG webOS
+# Kick TV (Unofficial) for LG and Samsung TVs
 
-Watch Kick livestreams on an LG webOS TV. It opens on your last stream and keeps
-your channels in a sidebar. No sign-in. You get live status, viewer counts,
+Watch Kick livestreams on an LG (webOS) or Samsung (Tizen) TV. It opens on your
+last stream and keeps your channels in a sidebar. No sign-in. You get live status, viewer counts,
 pinning, a live channel browser with categories, past videos (VODs) with chat
 replay, an optional read-only chat overlay with real Kick and
 7TV emotes and badges, quality options, low latency, raid follow, a sleep timer,
@@ -32,11 +32,11 @@ something. Use it at your own risk.
 </tr>
 </table>
 
-The video looks black in these shots because webOS draws the stream on a
+The video looks black in these shots because the TV draws the stream on a
 hardware layer that screen captures cannot grab. On the TV it plays normally
 behind the interface.
 
-## Install
+## Install on an LG TV (webOS)
 
 LG does not allow apps like this in the Content Store, so you sideload it in
 Developer Mode.
@@ -90,13 +90,63 @@ if (!util.isDate) util.isDate = (d) => Object.prototype.toString.call(d) === '[o
 NODE_OPTIONS="--require ./shim.js" ares-install --device tv com.barisahmet.kicktv_1.0.0_all.ipk
 ```
 
+## Install on a Samsung TV (Tizen)
+
+Samsung only installs packages signed with a certificate made for your own TV, so
+there is no ready-made file in Releases. You build and sign it once with Samsung's
+free tools. Tested on a Tizen 9 TV; older Samsung models may work but are untested.
+
+### 1. Turn on Developer Mode
+
+1. On the TV, open Smart Hub, go to **Apps**, then **App Settings** (on some models
+   just stay on the Apps screen).
+2. Type `12345` with the remote or the on-screen number pad.
+3. Turn **Developer mode** on, enter your computer's IP address (not the TV's), and
+   select OK.
+4. Restart the TV: hold the power button until it turns off and on again.
+
+The TV and the computer must be on the same network. Guest Wi-Fi networks usually
+keep devices apart, and then the computer cannot reach the TV.
+
+### 2. Get Samsung's tools and a certificate
+
+1. Download the Tizen Studio CLI installer for your system (`web-cli_...`) from
+   https://download.tizen.org/sdk/Installer/ (the newest `tizen-studio_*` folder) and
+   run it with `--accept-license ~/tizen-studio`. On an Apple Silicon Mac the tools
+   need Rosetta: `softwareupdate --install-rosetta --agree-to-license`.
+2. Add the Samsung TV parts:
+
+   ```
+   ~/tizen-studio/package-manager/package-manager-cli.bin install --accept-license \
+     Certificate-Manager cert-add-on TV-SAMSUNG-Extension-Tools TV-SAMSUNG-Public-WebAppDevelopment
+   ```
+
+3. Connect to the TV: `~/tizen-studio/tools/sdb connect YOUR_TV_IP`
+4. Open `~/tizen-studio/tools/certificate-manager`, press **+**, choose **Samsung**,
+   then **TV**. Name the profile (for example `kicktv`), create a new author
+   certificate, sign in with your Samsung account, and create a new distributor
+   certificate. Your TV's ID (DUID) is filled in while the TV is connected.
+
+### 3. Build and install
+
+```
+sh platforms/tizen/build.sh kicktv
+~/tizen-studio/tools/ide/bin/tizen install -s YOUR_TV_IP:26101 -n KickTV.wgt -- "$PWD/dist"
+```
+
+Kick TV then shows up with your other apps.
+
 ## Using it
 
 - First launch has no channels. Add one by its Kick name and it shows up in the
   list.
 - After that it opens on your last channel if it is live.
 - Move the pointer or press left or right to open the channel list. It hides
-  again after a few seconds.
+  again after a few seconds. Samsung remotes have no pointer; use the arrow keys
+  and OK.
+- The colour buttons below are the remote's red, green, yellow and blue keys. A
+  Samsung Smart Remote without them can usually show them on screen with its 123
+  button.
 - Click a live channel to watch. Hover one for the pin and remove buttons.
   Pinned channels sit at the top while they are live.
 - Click an offline channel, or press the yellow button while watching, to see
@@ -152,6 +202,10 @@ A webOS page cannot call kick.com directly, and Kick blocks the TV's default
 requests. So the app includes a small background service that fetches Kick's
 data for it and hands the stream to the TV's player. It is bundled in the same
 package, nothing to set up.
+
+On Samsung the same service runs as a Tizen web service. There the app may also
+ask kick.com itself, which it does while the service is starting. The app
+detects which TV it is on (`app/js/platform.js`); everything else is shared.
 
 ## Local checks
 
