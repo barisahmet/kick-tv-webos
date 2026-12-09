@@ -7,7 +7,7 @@ var settings = { open: false, focus: 0, items: [],
                  chatSize: 'medium', chatOpacity: 'high', chatSeparate: false,
                  chatBackground: 'black', chatTransparency: 84, chatBots: 'show',
                  chatEmotes: 'images', chatTimestamps: false, chatDelay: -1,
-                 chatEvents: true, chatPinned: true, raidFollow: true,
+                 chatEvents: true, chatPinned: true, raidFollow: true, livePreviews: false,
                  sleepMin: 0,           // minutes left on the sleep timer; never saved (sleep.js)
                  alerts: 'all', notifySec: 10, saverMin: 1,
                  uiText: 'normal', chatResizePreview: true };
@@ -141,6 +141,7 @@ function loadSettings() {
   settings.diagnostics = !!s.diagnostics;
   settings.hideBots = s.hideBots !== false;      // on unless deliberately turned off
   settings.raidFollow = s.raidFollow !== false;
+  settings.livePreviews = s.livePreviews === true;   // experimental, off unless turned on
   settings.rememberDim = s.rememberDim === true;
   settings.dim = settings.rememberDim && s.dim === true;
   var st = parseFloat(s.dimStrength);
@@ -162,7 +163,7 @@ function saveSettings() {
     var serialized = JSON.stringify({
       lowlatency: settings.lowlatency, autoadvance: settings.autoadvance, autoSkipWatched: settings.autoSkipWatched,
       hideOffline: settings.hideOffline, diagnostics: settings.diagnostics,
-      hideBots: settings.hideBots, raidFollow: settings.raidFollow,
+      hideBots: settings.hideBots, raidFollow: settings.raidFollow, livePreviews: settings.livePreviews,
       dim: settings.rememberDim ? settings.dim : false, rememberDim: settings.rememberDim,
       dimStrength: settings.dimStrength, dimScope: settings.dimScope,
       alerts: settings.alerts, notifySec: settings.notifySec, saverMin: settings.saverMin,
@@ -205,6 +206,7 @@ function settingsBuild() {
     { kind: 'toggle', key: 'autoSkipWatched', label: 'Skip watched videos' },
     { kind: 'toggle', key: 'hideOffline', label: 'Hide offline' },
     { kind: 'toggle', key: 'hideBots', label: 'Hide bot streams' },
+    { kind: 'toggle', key: 'livePreviews', label: 'Live previews' },
     { kind: 'blockedcats', label: 'Blocked categories' },
     { kind: 'backup', label: 'Backup & restore' },
     { kind: 'toggle', key: 'diagnostics', label: 'Diagnostics' },
@@ -219,6 +221,8 @@ function settingsBuild() {
     { kind: 'range', key: 'saverMin', label: 'Burn-in guard',
       range: { id: 'burn-in-guard', min: 0, max: 10, step: 1, unit: 'min' } }
   ];
+  // Only where this TV can decode a preview in software (live-preview.js).
+  if (livePreviewSupport !== true) items = items.filter(function (it) { return it.key !== 'livePreviews'; });
   // (The update entry lives as a chip in the Settings header, not a list row.)
   return items;
 }
@@ -354,6 +358,12 @@ function renderSettings() {
       value.appendChild(pill);
     }
     el.appendChild(value);
+    if (it.key === 'livePreviews' && settings.livePreviews) {
+      el.classList.add('setting-warn-row');
+      var warn = document.createElement('div'); warn.className = 'setting-warn';
+      warn.textContent = 'EXPERIMENTAL: disable if you encounter playback errors';
+      el.appendChild(warn);
+    }
     if (it.kind === 'range') {
       var slider = document.createElement('input'); slider.type = 'range'; slider.tabIndex = -1;
       slider.id = it.range.id; slider.className = 'chat-setting-slider';
@@ -468,6 +478,7 @@ var SETTINGS_DESC = {
   autoadvance: 'Offer the next video after a 10-second countdown you can cancel. Live streams continue to another channel, with pinned channels first.',
   autoSkipWatched: 'Skip already watched recordings when automatically choosing the next video. You can still play them yourself.',
   hideOffline: 'Put offline channels in a collapsed group at the bottom. Open the group whenever you need it.',
+  livePreviews: 'After you rest on a channel for a second, its preview plays the stream, silent and in low quality, instead of a still picture.',
   hideBots: 'Hide fake streams from Browse — the ones with random channel names and random titles that pad their viewer counts.',
   blockedcats: 'Categories you would rather not see. Followed channels streaming in one drop to the bottom of the list, greyed out, and stay quiet. Block a category from Browse, then Categories.',
   backup: 'Scan the code with your phone camera to search Kick and add channels from there, save your channels and settings to the phone, or bring them back after a reinstall.',
@@ -586,6 +597,8 @@ function applyToggle(key) {
   } else if (key === 'hideBots') {
     if (browse.open) { browse.gridIdx = 0; renderBrowse(); }
     toast('Bot streams ' + (settings.hideBots ? 'hidden' : 'shown'));
+  } else if (key === 'livePreviews') {
+    toast('Live previews ' + (settings.livePreviews ? 'on' : 'off'));   // a running preview stops itself when off
   } else if (key === 'diagnostics') {
     syncDiagnostics();
     toast('Diagnostics overlay ' + (settings.diagnostics ? 'on' : 'off'));

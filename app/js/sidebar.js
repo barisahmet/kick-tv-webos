@@ -267,9 +267,12 @@ function applySideFocus() {
    focused list row — used by the sidebar and the quick-switch popup. The window
    appears instantly with a loading spinner; the frame swaps in when loaded
    (usually at once, thanks to prefetching). */
-var previewCache = {};   // slug -> { t, url, bitmap, img, ready }; v1 thumbnails live on images.kick.com, which loads directly
-var previewPending = Object.create(null);
+var previewCache = {};   // slug -> { t, url, etag, bitmap, img, ready }; the v1 thumbnail host loads directly
+var previewPending = Object.create(null);   // slug -> { callbacks, abort } for a lookup under way
+var previewPlaybackUrls = Object.create(null);   // slug -> signed playback link from the same lookup (live previews)
 var PREVIEW_REFRESH_MS = 60000;   // how old a frame may get before the warmer fetches the next one
+var PREVIEW_HOVER_REFRESH_MS = 30000;   // a highlighted card older than this fetches a newer frame behind it
+var PREVIEW_SETTLE_MS = 150;      // how long a highlight rests before a card asks the network
 /* The preview card's size in device pixels. Read once from the stylesheet (it is
    fixed there) and the screen's pixel ratio, so every frame is scaled to exactly
    what this TV draws — no bigger. */
@@ -330,18 +333,25 @@ function scalePreviewBitmap(full) {
   return canvas.transferToImageBitmap ? canvas.transferToImageBitmap() : canvas;
 }
 var PREVIEW_FRAME_TIMEOUT_MS = 3000;
-function loadPreviewFrame(url, done) {
-  var settled = false, xhr = null, img = null, releasePrep = null;
+/* Kick serves a channel's frame from one fixed address and swaps the picture behind
+   it (max-age=60 plus stale-while-revalidate; a cache-busting query is refused with
+   a 400). A plain request could hand back the browser's stale copy, so it asks with
+   cache 'no-cache': the browser revalidates with the ETag, and a frame whose ETag is
+   the one already on screen (`knownTag`) is reported back without a decode.
+   done(bitmap, image, etag): both null means no new picture (unchanged or failed). */
+function loadPreviewFrame(url, knownTag, done) {
+  var settled = false, ctrl = null, slow = null, img = null, releasePrep = null;
   var timer = setTimeout(function () { once(null, null); }, PREVIEW_FRAME_TIMEOUT_MS);
-  function once(bitmap, image) {
+  function once(bitmap, image, etag) {
     if (settled) { if (bitmap && bitmap.close) bitmap.close(); return; }
-    settled = true; clearTimeout(timer);
-    if (xhr) { xhr.onload = xhr.onerror = xhr.ontimeout = null; try { xhr.abort(); } catch (e) {} }
+    settled = true; clearTimeout(timer); clearTimeout(slow);
+    if (ctrl) { try { ctrl.abort(); } catch (e) {} }
     if (img) { img.onload = img.onerror = null; if (img !== image) img.src = ''; }
     if (releasePrep) { releasePrep(); releasePrep = null; }
-    done(bitmap, image);
+    done(bitmap, image, etag || null);
   }
   function viaImage() {
+    clearTimeout(slow);
     if (settled || img) return;
     img = new Image();
     img.onload = function () { once(null, img); };
@@ -349,48 +359,61 @@ function loadPreviewFrame(url, done) {
     img.src = url;
   }
   function cancel() { once(null, null); }
-  if (!window.createImageBitmap) { viaImage(); return cancel; }
-  xhr = new XMLHttpRequest();
-  try {
-    xhr.open('GET', url, true);
-    xhr.responseType = 'blob';
-    xhr.timeout = 1500;
-    xhr.onload = function () {
-      if (settled) return;
-      if (xhr.status !== 200 || !xhr.response) { viaImage(); return; }
-      var blob = xhr.response;
-      queuePreviewPrep(function (next) {
-        if (settled) { next(); return; }
-        var released = false;
-        releasePrep = function () { if (!released) { released = true; next(); } };
-        function failed() { if (settled) return; releasePrep(); releasePrep = null; viaImage(); }
-        try {
-          createImageBitmap(blob).then(function (full) {
-            if (settled) { if (full.close) full.close(); return; }
-            var bitmap = null;
-            try { bitmap = scalePreviewBitmap(full); } catch (e) { if (full.close) full.close(); logError(e); }
-            if (bitmap) once(bitmap, null); else failed();
-          }, failed);
-        } catch (e) { failed(); }
-      });
-    };
-    xhr.onerror = xhr.ontimeout = viaImage;
-    xhr.send();
-  } catch (e) { viaImage(); }
+  if (!window.createImageBitmap || !window.fetch) { viaImage(); return cancel; }
+  ctrl = window.AbortController ? new AbortController() : null;
+  slow = setTimeout(function () { if (ctrl) ctrl.abort(); viaImage(); }, 1500);
+  var etag = null;
+  fetch(url, { cache: 'no-cache', signal: ctrl ? ctrl.signal : undefined }).then(function (res) {
+    if (settled) return null;
+    if (!res.ok) throw new Error('preview HTTP ' + res.status);
+    etag = res.headers.get('etag');
+    if (etag && etag === knownTag) { once(null, null, etag); return null; }
+    return res.blob();
+  }).then(function (blob) {
+    clearTimeout(slow);
+    if (!blob || settled) return;
+    queuePreviewPrep(function (next) {
+      if (settled) { next(); return; }
+      var released = false;
+      releasePrep = function () { if (!released) { released = true; next(); } };
+      function failed() { if (settled) return; releasePrep(); releasePrep = null; viaImage(); }
+      try {
+        createImageBitmap(blob).then(function (full) {
+          if (settled) { if (full.close) full.close(); return; }
+          var bitmap = null;
+          try { bitmap = scalePreviewBitmap(full); } catch (e) { if (full.close) full.close(); logError(e); }
+          if (bitmap) once(bitmap, null, etag); else failed();
+        }, failed);
+      } catch (e) { failed(); }
+    });
+  }).catch(function () { viaImage(); });
   return cancel;
 }
 /* Resolve a channel's current frame AND prepare it, then swap it into the cache.
-   Each new frame has its own versionId in the URL. Until the new one is ready the
-   cache keeps the previous frame, so a card never waits on the network once a
-   channel has been warmed. */
-// `urgent` is for a frame someone is waiting on (a highlighted row that was not
-// warmed yet, a Browse card); the background warmer leaves it off.
+   The address can stay the same while the picture changes, so the frame is always
+   asked for; loadPreviewFrame skips the decode when the ETag says it is unchanged.
+   Until a new one is ready the cache keeps the previous frame, so a card never
+   waits on the network once a channel has been warmed. */
+// `urgent` is for a frame someone is waiting on (a highlighted row, a Browse card);
+// the background warmer leaves it off. Returns a function that withdraws `done`;
+// the lookup itself is only dropped once nobody else (the warmer, another card) is
+// waiting on it.
 function fetchPreviewUrl(slug, done, urgent) {
-  if (previewPending[slug]) { if (done) previewPending[slug].push(done); return; }
-  previewPending[slug] = done ? [done] : [];
+  var job = previewPending[slug], fresh = !job;
+  if (fresh) job = previewPending[slug] = { callbacks: [], abort: null };
+  if (done) job.callbacks.push(done);
+  if (fresh) startPreviewFetch(slug, job, urgent);
+  return function () {
+    var i = done ? job.callbacks.indexOf(done) : -1;
+    if (i !== -1) job.callbacks.splice(i, 1);
+    if (!job.callbacks.length && job.abort) job.abort();
+  };
+}
+function startPreviewFetch(slug, job, urgent) {
   var settled = false, request = null, cancelFrame = null;
   // One budget covers the channel lookup, network queue, image and decode.
   var timer = setTimeout(finish, PREVIEW_FRAME_TIMEOUT_MS);
+  job.abort = finish;
   function cancelRequest() {
     if (typeof request === 'function') request();
     else if (request && request.cancel) request.cancel();
@@ -400,23 +423,24 @@ function fetchPreviewUrl(slug, done, urgent) {
     settled = true; clearTimeout(timer);
     cancelRequest();
     if (cancelFrame) cancelFrame();
-    var callbacks = previewPending[slug] || [];
-    delete previewPending[slug];
+    if (previewPending[slug] === job) delete previewPending[slug];
+    var callbacks = job.callbacks.splice(0);
     callbacks.forEach(function (callback) { try { callback(); } catch (e) { logError(e); } });
   }
   request = serviceGet('/api/v1/channels/' + encodeURIComponent(slug), function (err, raw) {
     if (settled) return;
     var url = err ? null : pickPreviewUrl(raw);
+    if (!err && raw && raw.playback_url) previewPlaybackUrls[slug] = raw.playback_url;
     var old = previewCache[slug];
     if (!url) { finish(); return; }
-    if (old && old.url === url && old.ready) { old.t = Date.now(); finish(); return; }
-    cancelFrame = loadPreviewFrame(url, function (bitmap, img) {
+    var knownTag = old && old.ready && old.url === url ? old.etag : null;
+    cancelFrame = loadPreviewFrame(url, knownTag, function (bitmap, img, etag) {
       if (settled) { releasePreview({ bitmap: bitmap }); return; }
       if (bitmap || img) {
         releasePreview(old);
-        previewCache[slug] = { t: Date.now(), url: url, bitmap: bitmap, img: img, ready: true };
-      } else if (!old) previewCache[slug] = { t: Date.now(), url: url, bitmap: null, img: null, ready: false };
-      else old.t = Date.now();          // keep showing the last good frame; retry next round
+        previewCache[slug] = { t: Date.now(), url: url, etag: etag, bitmap: bitmap, img: img, ready: true };
+      } else if (!old) previewCache[slug] = { t: Date.now(), url: url, etag: null, bitmap: null, img: null, ready: false };
+      else old.t = Date.now();          // same picture, or it failed: keep the last good frame
       finish();
     });
   }, { priority: urgent ? 1 : 3 });  // idle: never ahead of the channel list refresh
@@ -439,6 +463,7 @@ function prunePreviews(keep) {
   for (var slug in previewCache) {
     if (keep.indexOf(slug) === -1 && !previewPending[slug]) { releasePreview(previewCache[slug]); delete previewCache[slug]; }
   }
+  for (var p in previewPlaybackUrls) if (keep.indexOf(p) === -1) delete previewPlaybackUrls[p];
 }
 /* Keep every live channel's frame warm in the background, on a one-minute beat,
    so opening the sidebar or surf list shows real frames at once. Stale ones only,
@@ -481,6 +506,11 @@ setInterval(function () { warmPreviews(false); }, PREVIEW_REFRESH_MS);
 // Copy a prepared frame onto the card's canvas, clipped to the card's inner
 // rounded corners (a canvas is not clipped by its parent's border-radius).
 function drawPreviewFrame(card, entry) {
+  var src = entry.bitmap || entry.img;
+  drawPreviewSource(card, src, entry.bitmap ? src.width : src.naturalWidth, entry.bitmap ? src.height : src.naturalHeight);
+}
+// Any drawable (a still, or a live preview's VideoFrame) of iw x ih pixels.
+function drawPreviewSource(card, src, iw, ih) {
   var size = previewTargetSize();
   var canvas = card.querySelector('canvas.prevframe');
   if (!canvas) {
@@ -500,9 +530,7 @@ function drawPreviewFrame(card, entry) {
   ctx.closePath();
   ctx.clip();
   // Cover-crop. A prepared bitmap is already the card's width, so for a 16:9
-  // stream this is a straight copy; anything else is scaled here as a fallback.
-  var src = entry.bitmap || entry.img;
-  var iw = entry.bitmap ? src.width : src.naturalWidth, ih = entry.bitmap ? src.height : src.naturalHeight;
+  // stream this is a straight copy; anything else is scaled here.
   if (iw && ih) {
     var s = Math.max(w / iw, h / ih);
     ctx.drawImage(src, (iw - w / s) / 2, (ih - h / s) / 2, w / s, h / s, 0, 0, w, h);
@@ -544,10 +572,31 @@ function positionStreamPreview(panel, row, container) {
   if (panel.style.transform !== transform) panel.style.transform = transform;
 }
 function makePreviewCard(elId, currentSlugFn, positionFn) {
-  var slugShowing = null, urlShowing = null, timer = null, titleFont = null;
+  var slugShowing = null, timer = null, stopFetch = null, titleFont = null;
+  var hoverAt = 0, stopLive = null;
   function el() { return document.getElementById(elId); }
+  function dropLive() { if (stopLive) { var stop = stopLive; stopLive = null; stop(); } }
+  // Live previews: the playlist is read now, the picture moves a second after the
+  // highlight landed. Only over a still that is already showing.
+  function armLive(slug) {
+    if (stopLive || !livePreviewsOn() || slugShowing !== slug) return;
+    stopLive = startLivePreview(slug, el(), hoverAt + LIVE_PREVIEW_DWELL_MS - Date.now(), function () {
+      return slugShowing === slug && currentSlugFn() === slug;
+    });
+  }
+  // Leaving a row withdraws its request (the warmer may still finish it).
+  function dropFetch() { if (stopFetch) { var stop = stopFetch; stopFetch = null; stop(); } }
+  function fetchFor(slug, then) {
+    dropFetch();
+    stopFetch = fetchPreviewUrl(slug, function () {
+      stopFetch = null;
+      if (slugShowing === slug) then();
+    }, true);
+  }
   function hide() {
-    slugShowing = null; urlShowing = null;
+    slugShowing = null;
+    dropFetch();
+    dropLive();
     var e = el();
     if (e && e.className !== 'hidden') e.className = 'hidden';
   }
@@ -585,20 +634,28 @@ function makePreviewCard(elId, currentSlugFn, positionFn) {
     var entry = previewCache[slug];
     if (!entry || !entry.ready) return;
     var e = el();
-    if (urlShowing !== entry.url || e._frameSlug !== slug) {
+    // Each prepared frame is its own cache entry; the URL alone no longer tells
+    // frames apart, since Kick keeps one address per channel. A live preview that
+    // is drawing owns the canvas.
+    if (e._frame !== entry && !e._live) {
       drawPreviewFrame(e, entry);
-      urlShowing = entry.url; e._frameSlug = slug;
+      e._frame = entry; e._frameSlug = slug;
     }
     reveal(e, '');
     setTitle(e, slug);
   }
-  // A warmed frame is ready to draw: show it on the spot, and swap in a newer one
-  // if the warmer brings it while the card is still up.
+  // A warmed frame is ready to draw: show it on the spot. If it is getting old, ask
+  // for the current one behind it once the highlight rests, and swap it in when it
+  // lands; moving on before then withdraws the request.
   function showWarm(slug) {
     present(slug);
-    if (Date.now() - previewCache[slug].t >= PREVIEW_REFRESH_MS) {
-      fetchPreviewUrl(slug, function () { if (slugShowing === slug) present(slug); });
-    }
+    var stale = Date.now() - previewCache[slug].t >= PREVIEW_HOVER_REFRESH_MS;
+    if (!stale && !livePreviewsOn()) return;
+    timer = setTimeout(function () {
+      if (currentSlugFn() !== slug) return;
+      if (stale) fetchFor(slug, function () { present(slug); });
+      armLive(slug);
+    }, PREVIEW_SETTLE_MS);
   }
   function update() {
     var slug = currentSlugFn();
@@ -606,25 +663,26 @@ function makePreviewCard(elId, currentSlugFn, positionFn) {
     var want = !!(slug && c && c.live && slug !== state.current);
     if (want && slug === slugShowing) { if (el().className !== 'hidden') positionFn(el()); return; }
     clearTimeout(timer);
+    dropFetch();
+    dropLive();
     if (!want) { hide(); return; }
     slugShowing = slug;
+    hoverAt = Date.now();
     if (previewReady(slug)) { showWarm(slug); return; }
     // Not warmed yet. A card already up glides along with a spinner; a hidden one
     // waits for the highlight to settle. Either way the network is only asked once
     // the highlight rests.
     var e = el();
-    urlShowing = null;
     if (e.className !== 'hidden') { reveal(e, 'loading'); setTitle(e, slug); }
     timer = setTimeout(function () {
       if (currentSlugFn() !== slug) { hide(); return; }
       reveal(e, 'loading');
       setTitle(e, slug);
-      fetchPreviewUrl(slug, function () {
-        if (slugShowing !== slug) return;
-        if (previewReady(slug)) present(slug);
+      fetchFor(slug, function () {
+        if (previewReady(slug)) { present(slug); armLive(slug); }
         else hide();                    // no thumbnail: no stuck spinner
-      }, true);
-    }, 150);
+      });
+    }, PREVIEW_SETTLE_MS);
   }
   return { update: update, cancel: function () { clearTimeout(timer); hide(); } };
 }

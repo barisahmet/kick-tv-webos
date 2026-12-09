@@ -30,6 +30,21 @@ window.runSettingsTests = async function (assert) {
   assert(settings.uiText === 'large' && rowFor('uiText').querySelector('[role="switch"]').getAttribute('aria-checked') === 'true', 'remote Right toggles Big UI back on');
   click(rowFor('hideBots').querySelector('[role="switch"]'));
   assert(settings.hideBots === false && JSON.parse(fixtureStore['kicktv.settings']).hideBots === false, 'global boolean switch persists its disabled state');
+  // Live previews: only offered where a software decoder exists; off by default; warns when on.
+  var realSupport = livePreviewSupport;
+  livePreviewSupport = false; closeSettings(); openSettings();
+  assert(!rowFor('livePreviews'), 'live previews are not offered without a software decoder');
+  livePreviewSupport = true; closeSettings(); openSettings();
+  var lpRow = rowFor('livePreviews');
+  assert(lpRow && settings.livePreviews === false && !lpRow.querySelector('.setting-warn'), 'live previews start off, without a warning');
+  click(lpRow.querySelector('[role="switch"]'));
+  lpRow = rowFor('livePreviews');
+  assert(settings.livePreviews === true && JSON.parse(fixtureStore['kicktv.settings']).livePreviews === true, 'live previews switch persists');
+  var lpWarn = lpRow.querySelector('.setting-warn');
+  assert(lpWarn && lpWarn.textContent === 'EXPERIMENTAL: disable if you encounter playback errors' && lpWarn.offsetTop > lpRow.querySelector('.slabel').offsetTop, 'the experimental warning shows under the row');
+  click(lpRow.querySelector('[role="switch"]'));
+  assert(settings.livePreviews === false && !rowFor('livePreviews').querySelector('.setting-warn'), 'turning it off removes the warning');
+  livePreviewSupport = realSupport;
   var initialChat = settings.chat;
   click(rowFor('chatopt').querySelector('[role="switch"]'));
   assert(settings.chat !== initialChat && !chatopt.open, 'chat switch toggles without opening its subpage');
