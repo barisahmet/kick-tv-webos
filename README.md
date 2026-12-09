@@ -144,6 +144,7 @@ Kick TV then shows up with your other apps.
 - Move the pointer or press left or right to open the channel list. It hides
   again after a few seconds. Samsung remotes have no pointer; use the arrow keys
   and OK.
+- During playback, the status badge shows the current picture resolution and whether you are live, behind, or watching a recording. If it shows a delay, press OK once to return to live.
 - The colour buttons below are the remote's red, green, yellow and blue keys. A
   Samsung Smart Remote without them can usually show them on screen with its 123
   button.
