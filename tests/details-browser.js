@@ -52,8 +52,8 @@ window.runDetailsTests = async function (assert) {
     assert(pending.length === count, 'passing over a row faster than the settle time asks nothing');
     // Live previews: armed once the highlight rests over a still, stopped on leaving.
     var realStart = startLivePreview, realSupport = livePreviewSupport, lives = [];
-    startLivePreview = function (slug, card, delayMs, wanted) {
-      var s = { slug: slug, delay: delayMs, wanted: wanted, stopped: 0 };
+    startLivePreview = function (slug, card, wanted) {
+      var s = { slug: slug, at: Date.now(), wanted: wanted, stopped: 0 };
       lives.push(s); return function () { s.stopped++; };
     };
     livePreviewSupport = true; settings.livePreviews = false;
@@ -61,8 +61,10 @@ window.runDetailsTests = async function (assert) {
       current = 'beta'; controller.update(); await fixtureWait(200);
       assert(lives.length === 0, 'no live preview while the setting is off');
       settings.livePreviews = true;
+      var landed = Date.now();
       current = 'gamma'; controller.update(); await fixtureUntil(function () { return lives.length === 1; });
-      assert(lives[0].slug === 'gamma' && lives[0].delay > 700 && lives[0].delay <= LIVE_PREVIEW_DWELL_MS && lives[0].wanted(), 'the live preview starts a second after the highlight landed');
+      assert(lives[0].slug === 'gamma' && lives[0].wanted(), 'the live preview starts for the highlighted channel');
+      assert(lives[0].at - landed >= PREVIEW_SETTLE_MS - 20 && lives[0].at - landed < PREVIEW_SETTLE_MS + 400, 'it starts as soon as the highlight settles, with no extra wait');
       current = 'beta'; controller.update();
       assert(lives[0].stopped === 1 && !lives[0].wanted(), 'moving on stops the live preview');
       await fixtureUntil(function () { return lives.length === 2; });

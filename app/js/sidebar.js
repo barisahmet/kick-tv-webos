@@ -573,14 +573,14 @@ function positionStreamPreview(panel, row, container) {
 }
 function makePreviewCard(elId, currentSlugFn, positionFn) {
   var slugShowing = null, timer = null, stopFetch = null, titleFont = null;
-  var hoverAt = 0, stopLive = null;
+  var stopLive = null;
   function el() { return document.getElementById(elId); }
   function dropLive() { if (stopLive) { var stop = stopLive; stopLive = null; stop(); } }
-  // Live previews: the playlist is read now, the picture moves a second after the
-  // highlight landed. Only over a still that is already showing.
+  // Live previews start once the highlight has settled on a row, over a still that
+  // is already showing, and stop the moment it leaves.
   function armLive(slug) {
     if (stopLive || !livePreviewsOn() || slugShowing !== slug) return;
-    stopLive = startLivePreview(slug, el(), hoverAt + LIVE_PREVIEW_DWELL_MS - Date.now(), function () {
+    stopLive = startLivePreview(slug, el(), function () {
       return slugShowing === slug && currentSlugFn() === slug;
     });
   }
@@ -667,7 +667,6 @@ function makePreviewCard(elId, currentSlugFn, positionFn) {
     dropLive();
     if (!want) { hide(); return; }
     slugShowing = slug;
-    hoverAt = Date.now();
     if (previewReady(slug)) { showWarm(slug); return; }
     // Not warmed yet. A card already up glides along with a spinner; a hidden one
     // waits for the highlight to settle. Either way the network is only asked once

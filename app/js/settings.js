@@ -478,7 +478,7 @@ var SETTINGS_DESC = {
   autoadvance: 'Offer the next video after a 10-second countdown you can cancel. Live streams continue to another channel, with pinned channels first.',
   autoSkipWatched: 'Skip already watched recordings when automatically choosing the next video. You can still play them yourself.',
   hideOffline: 'Put offline channels in a collapsed group at the bottom. Open the group whenever you need it.',
-  livePreviews: 'After you rest on a channel for a second, its preview plays the stream, silent and in low quality, instead of a still picture.',
+  livePreviews: 'A highlighted channel\'s preview plays the stream, silent and in low quality, instead of a still picture.',
   hideBots: 'Hide fake streams from Browse — the ones with random channel names and random titles that pad their viewer counts.',
   blockedcats: 'Categories you would rather not see. Followed channels streaming in one drop to the bottom of the list, greyed out, and stay quiet. Block a category from Browse, then Categories.',
   backup: 'Scan the code with your phone camera to search Kick and add channels from there, save your channels and settings to the phone, or bring them back after a reinstall.',

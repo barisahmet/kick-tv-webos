@@ -47,12 +47,14 @@ function load(extra = {}) {
   return h;
 }
 
-test('the lowest H.264 rendition is picked from a master playlist', () => {
+test('the rendition is the smallest that covers the card on screen', () => {
   const h = load({ fetch() {}, VideoDecoder: undefined });
   const master = [
     '#EXTM3U',
     '#EXT-X-STREAM-INF:BANDWIDTH=8967000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2"',
     '1080p/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1427999,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2"',
+    '480p/index.m3u8',
     '#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2"',
     'audio_only/index.m3u8',
     '#EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,CODECS="avc1.4D401F,mp4a.40.2"',
@@ -60,11 +62,18 @@ test('the lowest H.264 rendition is picked from a master playlist', () => {
     '#EXT-X-STREAM-INF:BANDWIDTH=630000,RESOLUTION=640x360,CODECS="avc1.4D401E,mp4a.40.2"',
     '360p/index.m3u8'
   ].join('\n');
-  const v = h.pickLowestVariant(master, 'https://edge.example/master.m3u8?token=x');
-  assert.equal(v.url, 'https://cdn.example/160p/index.m3u8');
-  assert.equal(v.codec, 'avc1.4D401F');
-  assert.equal(v.height, 160);
-  assert.equal(h.pickLowestVariant('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="mp4a.40.2"\na.m3u8', 'https://x/'), null);
+  const base = 'https://edge.example/master.m3u8?token=x';
+  const v = h.pickPreviewVariant(master, base, 240);
+  assert.equal(v.url, 'https://edge.example/360p/index.m3u8');
+  assert.equal(v.codec, 'avc1.4D401E');
+  assert.equal(v.height, 360);
+  assert.equal(h.pickPreviewVariant(master, base, 160).height, 160, 'an exact fit is enough');
+  assert.equal(h.pickPreviewVariant(master, base, 2000).height, 1080, 'nothing covers it: the tallest');
+  assert.equal(h.pickPreviewVariant('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="mp4a.40.2"\na.m3u8', 'https://x/', 240), null);
+});
+test('the card height is read in page pixels, not device pixels', () => {
+  const h = load({ fetch() {}, VideoDecoder: undefined, devicePixelRatio: 2, previewTargetSize: () => ({ w: 852, h: 480, r: 20 }) });
+  assert.equal(h.livePreviewCardHeight(), 240);
 });
 test('a media playlist gives numbered absolute segments', () => {
   const h = load({ fetch() {}, VideoDecoder: undefined });
@@ -100,7 +109,9 @@ test('the option is hidden without a software H.264 decoder', async () => {
 function session(opts = {}) {
   let now = 1000, id = 0;
   const timers = new Map(), fetched = [], decoders = [], drawn = [], aborted = [];
-  const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,CODECS="avc1.4D401F,mp4a.40.2"\nhttps://cdn/160p.m3u8\n';
+  const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,CODECS="avc1.4D401F,mp4a.40.2"\nhttps://cdn/160p.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=630000,RESOLUTION=640x360,CODECS="avc1.4D401F,mp4a.40.2"\nhttps://cdn/360p.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1427999,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2"\nhttps://cdn/480p.m3u8\n';
   const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4,\nhttps://cdn/s10.ts\n#EXTINF:4,\nhttps://cdn/s11.ts\n#EXTINF:4,\nhttps://cdn/s12.ts\n';
   const seg = n => segment(Array.from({ length: 8 }, (_, i) => ({ pts: 90000 * 4 * n + i * 3000, nal: i === 0 ? 5 : 1 })));
   const main = { paused: false, listeners: {}, addEventListener(n, f) { this.listeners[n] = f; }, removeEventListener(n) { delete this.listeners[n]; } };
@@ -123,6 +134,8 @@ function session(opts = {}) {
     }, { isConfigSupported: () => Promise.resolve({ supported: true }) }),
     document: { hidden: false, getElementById: () => main },
     drawPreviewSource(card, frame) { drawn.push(frame); },
+    devicePixelRatio: 2,
+    previewTargetSize: () => ({ w: 852, h: 480, r: 20 }),
     playbackUrlFresh: () => true,
     serviceGet: opts.serviceGet || (() => { throw new Error('lookup not expected'); })
   });
@@ -144,17 +157,15 @@ function session(opts = {}) {
   }
   return { h, card, main, fetched, decoders, drawn, aborted, advance, flush, segs: () => fetched.filter(u => u.endsWith('.ts')) };
 }
-test('the playlist is read at once, but segments wait for the dwell', async () => {
+test('a preview starts at once, on the rendition that covers the card', async () => {
   const s = session(); let wanted = true;
-  s.h.startLivePreview('alpha', s.card, 850, () => wanted);
-  await s.advance(800);
-  assert.deepEqual(s.fetched, ['https://edge/master.m3u8?token=t', 'https://cdn/160p.m3u8']);
-  assert.equal(s.decoders.length, 0);
-  await s.advance(100);
+  s.h.startLivePreview('alpha', s.card, () => wanted);
+  await s.advance(1);
+  assert.deepEqual(s.fetched.slice(0, 2), ['https://edge/master.m3u8?token=t', 'https://cdn/360p.m3u8']);
   assert.equal(s.decoders[0].config.hardwareAcceleration, 'prefer-software');
   assert.equal(s.decoders[0].config.codec, 'avc1.4D401F');
-  assert.equal(s.segs()[0], 'https://cdn/s11.ts', 'starts one segment behind the live edge');
-  await s.advance(500);
+  assert.equal(s.segs()[0], 'https://cdn/s11.ts', 'starts one segment behind the live edge, with no wait');
+  await s.advance(300);
   assert(s.drawn.length > 0, 'frames reach the card');
   assert.equal(s.decoders[0].chunks[0].type, 'key');
   assert(s.drawn.every(f => f.closed), 'every drawn frame is released');
@@ -162,7 +173,7 @@ test('the playlist is read at once, but segments wait for the dwell', async () =
 });
 test('moving away stops fetching, closes the decoder and hands the canvas back', async () => {
   const s = session(); let wanted = true;
-  s.h.startLivePreview('alpha', s.card, 0, () => wanted);
+  s.h.startLivePreview('alpha', s.card, () => wanted);
   await s.advance(300);
   assert(s.drawn.length > 0);
   wanted = false;
@@ -177,7 +188,7 @@ test('moving away stops fetching, closes the decoder and hands the canvas back',
 });
 test('turning the setting off stops a running preview', async () => {
   const s = session();
-  s.h.startLivePreview('alpha', s.card, 0, () => true);
+  s.h.startLivePreview('alpha', s.card, () => true);
   await s.advance(300);
   s.h.settings.livePreviews = false;
   await s.advance(200);
@@ -186,7 +197,7 @@ test('turning the setting off stops a running preview', async () => {
 test('stopping before the playback link arrives cancels the lookup', async () => {
   let cancelled = 0, reply;
   const s = session({ noUrl: true, serviceGet: (path, cb) => { reply = cb; return { cancel() { cancelled++; } }; } });
-  const stop = s.h.startLivePreview('alpha', s.card, 1000, () => true);
+  const stop = s.h.startLivePreview('alpha', s.card, () => true);
   stop();
   assert.equal(cancelled, 1);
   reply(null, { livestream: { is_live: true }, playback_url: 'https://edge/master.m3u8?token=t' });
@@ -195,7 +206,7 @@ test('stopping before the playback link arrives cancels the lookup', async () =>
 });
 test('a main stream that pauses as the preview starts turns live previews off for the session', async () => {
   const s = session();
-  s.h.startLivePreview('alpha', s.card, 0, () => true);
+  s.h.startLivePreview('alpha', s.card, () => true);
   await s.advance(100);
   s.main.paused = true; s.main.listeners.pause();
   await s.advance(300);
@@ -205,7 +216,7 @@ test('a main stream that pauses as the preview starts turns live previews off fo
 });
 test('a channel switch (which also pauses the main video) does not count', async () => {
   const s = session();
-  s.h.startLivePreview('alpha', s.card, 0, () => true);
+  s.h.startLivePreview('alpha', s.card, () => true);
   await s.advance(100);
   s.main.paused = true; s.main.listeners.pause();
   s.h.state.current = 'alpha';
