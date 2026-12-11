@@ -11,7 +11,7 @@
 document.addEventListener('visibilitychange', function () {
   if (backupRestoreBlocked) return;
   if (document.hidden) {
-    cancelVodNext();
+    cancelReturnCheck(); suspendVodNext();
     saveVodProgress(true); saveLiveMark(true); pauseNotify();
     // Nobody is reading chat while another app is in front; parsing a busy room
     // for hours is wasted CPU. The setting is untouched, so it reconnects on return.
@@ -25,30 +25,27 @@ document.addEventListener('visibilitychange', function () {
   if (state.ready) startPlayerPoll();
   flushChatRender();
   if (state.current || state.vod) syncChat();    // reconnect what the background dropped
-  fetchFavorites(function () {
-    if (state.sidebarOpen) renderSidebar();
-    if (state.ready && !state.current && !state.vod) {
-      if (state.netDown) showNothing();
-      else retryLastVodAfterReconnect();
-    }
-  });
-  if (PB.active && state.current) { PB.recoverCount = 0; recoverPlayback(state.current); } // a deliberate check, not a failure
+  refreshOnReturn();
   pumpNotify();
 });
 window.addEventListener('pagehide', function () { saveVodProgress(true); saveLiveMark(true); });
-// Handle the network coming back or dropping out.
-window.addEventListener('online', function () {
-  if (backupRestoreBlocked) return;
+var returnRefreshPending = false, returnRefreshAt = 0;
+function refreshOnReturn() {
+  if (backupRestoreBlocked || document.hidden) return;
+  checkPlaybackOnReturn();
+  if (returnRefreshPending || (Date.now() - returnRefreshAt < 1500 && !state.netDown)) return;
+  returnRefreshPending = true;
   fetchFavorites(function () {
+    returnRefreshPending = false; returnRefreshAt = Date.now();
+    if (document.hidden) return;
     if (state.sidebarOpen) renderSidebar();
     if (state.ready && !state.current && !state.vod) {
-      if (state.netDown) showNothing();
+      if (state.netDown) { showNothing(); scheduleDownRetry(); }
       else retryLastVodAfterReconnect();
     }
   });
-  if (PB.active && state.current) { PB.recoverCount = 0; recoverPlayback(state.current); }
-  else if (state.netDown) scheduleDownRetry();
-});
+}
+window.addEventListener('online', refreshOnReturn);
 window.addEventListener('offline', function () {
   setNetDown(true);
   if (state.sidebarOpen) renderSidebar();
@@ -81,35 +78,26 @@ function resumeLastVodAtStartup(done) {
   // If none of the favorite lookups could reach Kick, the VOD lookup cannot
   // succeed either. Keep the marker and show the offline screen immediately.
   if (state.netDown) { done(false, true); return; }
+  var choice = startupChoice;
   document.getElementById('idle-load').className = '';
-  serviceGet('/api/v2/channels/' + encodeURIComponent(marker.slug) + '/videos', function (err, data) {
+  return lookupRecording(marker.slug, marker.id, function (err, list, index) {
     document.getElementById('idle-load').className = 'hidden';
     var currentMarker = loadLastVod();
-    if (!currentMarker || currentMarker.slug !== marker.slug || currentMarker.id !== marker.id) {
-      done(false, false);
-      return;
-    }
-    // This matters for a reconnect retry, when input is already enabled. A
-    // user-selected stream must always beat a late VOD-list response.
-    if (state.ready && (state.current || state.vod || startupRecoveryUiBusy())) {
-      done(false, true);
-      return;
+    if (choice !== startupChoice || !currentMarker || currentMarker.slug !== marker.slug ||
+        currentMarker.id !== marker.id || state.current || state.vod || startupRecoveryUiBusy()) {
+      done(false, true); return;
     }
     if (err) {
-      if (err === 404 || err === '404') clearLastVod();
-      done(false, !(err === 404 || err === '404'));
+      if (err === 'missing') clearLastVodMatch(marker.slug, marker.id);
+      done(false, err !== 'missing');
       return;
     }
-    if (!Array.isArray(data)) { done(false, true); return; }
-    var list = data.filter(playableVod);
-    var index = -1;
-    for (var i = 0; i < list.length; i++) {
-      if (vodStableId(list[i]) === marker.id) { index = i; break; }
-    }
-    if (index < 0) {
-      clearLastVod();
-      done(false, false);
-      return;
+    // Older builds may have persisted a legacy alias for a modern progress
+    // entry. An explicit dismissal still wins after resolving that alias.
+    var saved = loadVodProgress().items[vodProgressKey(marker.slug, list[index])];
+    if (saved && saved.dismissed) {
+      clearLastVodMatch(marker.slug, marker.id);
+      done(false, false); return;
     }
     if (!state.channels[marker.slug]) {
       state.channels[marker.slug] = offlineStub(marker.slug);
@@ -126,19 +114,30 @@ function resumeLastVodAtStartup(done) {
 function startupRecoveryUiBusy() {
   return document.hidden || state.mode !== 'player' || state.sidebarOpen || saver.on || anyPanelOpen();
 }
+var startupChoice = 0, startupRequest = null, startupAbandoned = false, splashTimer = null;
+function cancelStartupChoice() {
+  if (startupAbandoned) return;
+  startupAbandoned = true; startupChoice++;
+  clearTimeout(splashTimer);
+  clearTimeout(state.vodRecoveryRetryTimer);
+  if (document.getElementById('idle').className === 'splash') showNothing();
+  stopVodRequest(startupRequest); startupRequest = null;
+  state.vodRecoveryInFlight = false;
+  document.getElementById('idle-load').className = 'hidden';
+}
 function retryLastVodAfterReconnect() {
   if (!state.ready || state.current || state.vod || state.netDown || state.vodRecoveryInFlight) return;
-  if (!loadLastVod()) { showNothing(); return; }
+  if (startupAbandoned || !loadLastVod()) { showNothing(); return; }
   if (startupRecoveryUiBusy()) {
     clearTimeout(state.vodRecoveryRetryTimer);
     state.vodRecoveryRetryTimer = setTimeout(retryLastVodAfterReconnect, 1000);
     return;
   }
   state.vodRecoveryInFlight = true;
-  resumeLastVodAtStartup(function (resumed, retryable) {
+  startupRequest = resumeLastVodAtStartup(function (resumed, retryable) {
     state.vodRecoveryInFlight = false;
-    if (resumed || state.current || state.vod) return;
-    if (retryable && startupRecoveryUiBusy()) {
+    if (resumed || startupAbandoned || state.current || state.vod) return;
+    if (startupRecoveryUiBusy()) {
       clearTimeout(state.vodRecoveryRetryTimer);
       state.vodRecoveryRetryTimer = setTimeout(retryLastVodAfterReconnect, 1000);
       return;
@@ -147,83 +146,11 @@ function retryLastVodAfterReconnect() {
     if (target) play(target, retryable); else showNothing();
   });
 }
-function finishStartupWithoutVod(preserveLastVod) {
-  // The last watched channel may be one you don't follow (opened from Browse).
-  // It is not in the favorites data, so look it up directly and give it the
-  // same "last watched wins" priority a followed channel gets.
-  var last = loadLast();
-  if (last && state.order.indexOf(last) === -1 && !state.netDown) {
-    apiGet(last, function (err, raw) {
-      // Something else started, or the viewer took over after the boot deadline.
-      if (state.current || state.vod || (state.ready && bootChoiceSuperseded())) return;
-      if (!err && raw) {
-        var c = normalize(last, raw);
-        state.channels[last] = c;
-        if (c.live && c.playbackUrl) { play(last, preserveLastVod); return; }
-      }
-      finishStartupFallback(preserveLastVod);        // offline or gone: the usual chain
-    });
-    return;
-  }
-  finishStartupFallback(preserveLastVod);
-}
-function finishStartupFallback(preserveLastVod) {
-  var target = startupLiveTarget();
-  if (target) { play(target, preserveLastVod); return; }
-  // Nothing to play. On a fresh, empty setup, open the live browser so there
-  // is something to pick from right away; otherwise show the idle screen.
-  if (!getFavorites().length && !state.netDown) {
-    showState('empty');
-    openBrowse();
-  } else {
-    showNothing();
-    if (state.netDown) scheduleDownRetry();
-  }
-}
-// Try to get video on screen from a single ~50ms request — the saved VOD
-// marker or the last watched channel — instead of waiting ~2s for the full
-// favorites refresh. Calls done(false) to fall back to the favorites-based
-// startup decision.
-function quickStart(done) {
-  var marker = loadLastVod();
-  if (marker) {
-    resumeLastVodAtStartup(function (resumed) { done(!!resumed); });
-    return;
-  }
-  var last = loadLast();
-  if (!last) { done(false); return; }
-  // Relaunched within the last link's lifetime: start on it without a lookup.
-  var cached = state.channels[last], url = recallPlayback(last);
-  if (url && cached && cached.live) {
-    cached.playbackUrl = url;
-    play(last);
-    done(true);
-    return;
-  }
-  apiGet(last, function (err, raw) {
-    // A slow lookup can land long after the boot deadline handed over control.
-    if (state.current || state.vod || (state.ready && bootChoiceSuperseded())) { done(true); return; }
-    if (!err && raw) {
-      var c = normalize(last, raw);
-      state.channels[last] = c;
-      if (c.live && c.playbackUrl) { play(last, false, raw); done(true); return; }   // no refetch
-    }
-    done(false);
-  });
-}
-// The favorites fetch bounds each request but not the whole pass, and the splash
-// ignores every key, so a congested Luna bus could otherwise hold the app for
-// minutes. Boot therefore has its own deadline: once it expires we accept input
-// and show the idle screen from cached data, and the fetch keeps filling in behind.
-var BOOT_DEADLINE_MS = 8000;
-var bootDeadlineTimer = null;
 var backupRestoreNotice = '';
 var backupRestoreBlocked = false;
 // Becomes interactive exactly once, whichever path gets here first.
 function markBootReady() {
   if (state.ready) return false;
-  clearTimeout(bootDeadlineTimer);
-  bootDeadlineTimer = null;
   state.ready = true;
   if (backupRestoreNotice) { toast(backupRestoreNotice); backupRestoreNotice = ''; }
   startPlayerPoll();
@@ -231,10 +158,100 @@ function markBootReady() {
   setTimeout(function () { warmPreviews(false); }, 3000);   // after playback has its start
   return true;
 }
-// True once the viewer (or the deadline's idle screen) owns what is on screen, so
-// a late startup decision must not yank them somewhere else.
 function bootChoiceSuperseded() {
-  return !!(state.current || state.vod || state.sidebarOpen || state.mode !== 'player' || anyPanelOpen());
+  return startupAbandoned || state.current || state.vod || startupRecoveryUiBusy();
+}
+// Input and cached Channels are available before the first reply. Automatic
+// choice only waits for candidates ahead of it: saved VOD, last live, then
+// the most watched live pin, then the most watched unblocked live channel.
+function startDirectory() {
+  var favs = getFavorites(), last = loadLast(), marker = loadLastVod();
+  var pins = favs.filter(isPinned), answered = Object.create(null);
+  var waitingVod = !!marker, preserve = false, finished = false, chosen = false;
+  var redraw = null, showCached = false;
+  clearTimeout(splashTimer);
+  favs.forEach(function (slug) {
+    if (!state.channels[slug]) {
+      state.channels[slug] = offlineStub(slug);
+      state.channels[slug].loading = true;
+      state.order.push(slug);
+    }
+  });
+  markBootReady();
+  function paint() {
+    redraw = null;
+    if (state.sidebarOpen) renderSidebar();
+    if ((showCached || startupAbandoned) && !state.current && !state.vod && !anyPanelOpen() && favs.length) showNothing();
+  }
+  function choose() {
+    if (chosen || waitingVod || bootChoiceSuperseded()) return;
+    function chooseLive(slug, allowBlocked) {
+      var c = state.channels[slug];
+      if (!c || !answered[slug] || !c.live || !c.playbackUrl || (!allowBlocked && isChannelBlocked(c))) return false;
+      clearTimeout(splashTimer);
+      chosen = true;
+      play(slug, preserve, answered[slug]);
+      return true;
+    }
+    if (last && (!(last in answered) || chooseLive(last, true))) return;
+    // Preserve the original viewer-count order, including ties. Never let
+    // an early network reply or a cached live flag win the selection.
+    var best = null;
+    for (var i = 0; i < pins.length; i++) {
+      var pin = pins[i], channel = state.channels[pin];
+      if (!(pin in answered)) return;
+      if (answered[pin] && channel && channel.live && channel.playbackUrl && !isChannelBlocked(channel) &&
+          (!best || channel.viewers > state.channels[best].viewers)) best = pin;
+    }
+    if (best && chooseLive(best)) return;
+    if (!finished) return;
+    for (var j = 0; j < state.order.length; j++) if (chooseLive(state.order[j])) return;
+    clearTimeout(splashTimer);
+    if (!getFavorites().length && !state.netDown) {
+      showState('empty');
+      openBrowse();
+    } else {
+      showNothing();
+      if (state.netDown) scheduleDownRetry();
+    }
+  }
+  function progress(slug, err, raw) {
+    answered[slug] = err ? null : raw;
+    choose();
+    if (!redraw && (state.sidebarOpen || (showCached && !state.current && !state.vod))) redraw = setTimeout(paint, 120);
+  }
+  var cachedUrl = !marker && last && state.channels[last] && state.channels[last].live && recallPlayback(last);
+  if (cachedUrl) {
+    state.channels[last].playbackUrl = cachedUrl;
+    chosen = true; play(last);
+  } else if (favs.length) {
+    // Keep the familiar splash during a normal launch. The remote works
+    // immediately, and a slow launch still exposes cached home tiles after 8s.
+    splashTimer = setTimeout(function () {
+      if (!chosen && !bootChoiceSuperseded()) { showCached = true; paint(); }
+    }, 8000);
+  }
+  if (marker) {
+    state.vodRecoveryInFlight = true;
+    startupRequest = resumeLastVodAtStartup(function (resumed, retryable) {
+      state.vodRecoveryInFlight = false; waitingVod = false; preserve = retryable; chosen = resumed;
+      if (resumed) clearTimeout(splashTimer);
+      choose();
+    });
+  }
+  if (!chosen && last && !isFavorite(last)) {
+    apiGet(last, function (err, raw) {
+      if (bootChoiceSuperseded()) return;
+      if (!err) state.channels[last] = normalize(last, raw);
+      progress(last, err, raw);
+    });
+  }
+  fetchFavorites(function () {
+    finished = true;
+    if (state.vod && !state.vodReturn) state.vodReturn = startupLiveTarget();
+    choose(); clearTimeout(redraw); paint();
+    if (state.netDown && !state.current && !state.vod) scheduleDownRetry();
+  }, false, progress);
 }
 (function boot() {
   var restored = BackupRestore.recover();
@@ -261,36 +278,5 @@ function bootChoiceSuperseded() {
   state.lastInput = Date.now();
   setInterval(checkSaver, 1000);              // burn-in guard checks in every second — see checkSaver
   showState('splash');
-  // The quick start goes onto the Luna bus FIRST (its single request must not
-  // queue behind the favorites pool); the full refresh follows right behind
-  // and loads the other channels while playback is already starting.
-  bootDeadlineTimer = setTimeout(function () {
-    if (!markBootReady()) return;
-    showNothing();                            // cached channels give the idle screen something to show
-  }, BOOT_DEADLINE_MS);
-  var favoritesDone = false, favoritesWaiters = [];
-  quickStart(function (started) {
-    if (started) {
-      markBootReady();
-      return;
-    }
-    var decide = function () {                // nothing quick-startable: wait for real data
-      resumeLastVodAtStartup(function (resumed, retryable) {
-        var firstReady = markBootReady();     // startup choice is settled; accept input now
-        if (resumed) return;
-        // If the deadline already handed control over, only finish the startup
-        // choice when the viewer has not picked something themselves meanwhile.
-        if (!firstReady && bootChoiceSuperseded()) return;
-        finishStartupWithoutVod(retryable);
-      });
-    };
-    if (favoritesDone) decide(); else favoritesWaiters.push(decide);
-  });
-  fetchFavorites(function () {
-    favoritesDone = true;
-    // a quick-started VOD could not know where to return to before this
-    if (state.vod && !state.vodReturn) state.vodReturn = startupLiveTarget();
-    for (var i = 0; i < favoritesWaiters.length; i++) favoritesWaiters[i]();
-    favoritesWaiters = [];
-  });
+  startDirectory();
 })();

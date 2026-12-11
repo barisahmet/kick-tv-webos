@@ -10,7 +10,7 @@ const source = fs.readFileSync(path.join(__dirname, '../services/com.barisahmet.
 // list that contains one throws, exactly as OpenSSL 1.0.2 does for X25519.
 // keepsIdleConnections: an older Node, whose server.close() leaves a phone's
 // kept-alive connection open and still answered.
-function harness({ unsupportedCurves = [], tlsBroken = false, keepsIdleConnections = false } = {}) {
+function harness({ unsupportedCurves = [], tlsBroken = false, keepsIdleConnections = false, clock = Date } = {}) {
   const realHttp = require('node:http');
   const http = !keepsIdleConnections ? realHttp : { createServer(handler) {
     const server = realHttp.createServer(handler); server.closeIdleConnections = () => {}; return server;
@@ -40,7 +40,7 @@ function harness({ unsupportedCurves = [], tlsBroken = false, keepsIdleConnectio
     }
   };
   const timers = [];
-  const context = { require: name => name === 'webos-service' ? Service : name === 'https' ? https : name === 'http' ? http : name === 'os' ? require('node:os') : name === 'tls' ? tls : assert.fail(name), Buffer, process,
+  const context = { Date: clock, require: name => name === 'webos-service' ? Service : name === 'https' ? https : name === 'http' ? http : name === 'os' ? require('node:os') : name === 'tls' ? tls : assert.fail(name), Buffer, process,
     setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
     clearTimeout: t => { if (t) t.cleared = true; }, setInterval, clearInterval };
   vm.createContext(context); vm.runInContext(source, context);
@@ -206,7 +206,7 @@ test('past videos: an empty old list looks the channel up; a missing channel sta
   const pending = h.begin({ path: '/api/v2/channels/fresh/videos', compact: true });
   answer(h, pending.request, []);
   assert.equal(h.requests[1].options.path, '/api/v2/channels/fresh');
-  answer(h, h.requests[1], { ...channel, id: 501 });
+  answer(h, h.requests[1], { ...channel, id: 501, slug: 'fresh' });
   assert.equal(h.requests[2].options.path, '/api/v1/channels/501/videos');
   answer(h, h.requests[2], { data: [newVod('01bbbbbb-0000-7000-8000-000000000001', '2026-12-01T09:00:00Z', { is_live: true, duration: 0 })] });
   const [live] = JSON.parse(pending.replies[0].body);
@@ -749,4 +749,199 @@ test('phone page: when the TV cannot be reached, the picks stay ready to send ag
     assert.equal(page.el('add').hidden, false);
     assert.equal(page.timers.length, 0, 'nothing was sent, so there is nothing to wait for');
   } finally { await page.stop(); }
+});
+
+test('catalogue completeness requires both lists and preserves the current ID on an independent legacy failure', () => {
+  const h = harness(), path = '/api/v2/channels/channel/videos';
+  h.fetch('/api/v2/channels/channel', { ...channel, id: 77 });
+  const item = newVod('01aaaaaa-0000-7000-8000-000000000001', '2026-11-30T21:42:54Z');
+  const first = h.begin({ path, compact: true });
+  assert.equal(h.requests.length, 3, 'validated channel metadata avoids a separate channel lookup');
+  answer(h, h.requests[1], [oldVod(1, '2026-11-30 21:42:59')]);
+  answer(h, h.requests[2], {}, 503);
+  assert.equal(first.replies[0].catalogueComplete, false);
+  const second = h.begin({ path });
+  answer(h, h.requests[3], {}, 503);
+  answer(h, h.requests[4], { data: [item] });
+  assert.equal(second.replies[0].catalogueComplete, false);
+  assert.equal(JSON.parse(second.replies[0].body)[0].vod_id, item.id);
+  const recovered = h.begin({ path });
+  answer(h, h.requests[5], [oldVod(1, '2026-11-30 21:42:59')]);
+  answer(h, h.requests[6], { data: [item] });
+  assert.equal(recovered.replies[0].catalogueComplete, true);
+  assert.equal(JSON.parse(recovered.replies[0].body)[0].video.uuid, 'legacy-1');
+});
+
+test('all video catalogue steps and both playlist steps spend one eleven-second budget', () => {
+  let now = 100000;
+  const h = harness({ clock: { now: () => now, UTC: Date.UTC } });
+  const job = h.begin({ path: '/api/v2/channels/fresh/videos', operationId: 'test-a' });
+  now += 3800; answer(h, h.requests[0], []);
+  assert.equal(h.timers.at(-1).ms, 7200);
+  now += 4100; answer(h, h.requests[1], { id: 45, slug: 'fresh' });
+  assert.equal(h.timers.at(-1).ms, 3100);
+  h.timers.at(-1).fn();
+  answer(h, h.requests[2], { data: [] });
+  assert.equal(job.replies.length, 1);
+  assert.equal(job.replies[0].catalogueComplete, false);
+  const replies = [];
+  h.handlers.vodPlayback({ payload: { id: 'fixture-vod', operationId: 'test-b' }, respond: r => replies.push(r) });
+  now += 9500;
+  answer(h, h.requests[3], { playback_url: { vod: 'https://web.kick.com/m.m3u8' } });
+  assert.equal(h.timers.at(-1).ms, 1500);
+  h.timers.at(-1).fn();
+  answer(h, h.requests[4], '#EXTM3U');
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].error, 'timeout');
+});
+
+test('cancelled catalogue does not start a subsequent lookup or answer twice', () => {
+  const h = harness(), job = h.begin({ path: '/api/v2/channels/fresh/videos', operationId: 'test-c' });
+  h.handlers.cancelOperation({ payload: { operationId: 'test-c' }, respond() {} });
+  answer(h, job.request, [oldVod(1, '2026-11-30 21:42:59')]);
+  assert.equal(job.replies.length, 1);
+  assert.equal(job.replies[0].error, 'cancelled');
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.timers[0].cleared, true);
+  assert.equal(Object.keys(h.activeOperations).length, 0);
+});
+
+test('malformed recording identities or times cannot establish catalogue completeness', () => {
+  const modern = newVod('modern-id-9', '2026-11-30T21:42:54Z');
+  const legacy = oldVod(9, '2026-11-30 21:42:59', { source: 'https://fixture.invalid/old.m3u8' });
+  for (const bad of [{}, { created_at: legacy.created_at }, { id: 9 }, { id: 9, created_at: '2026-02-31 10:30:14' },
+    { id: 9, video: { uuid: {} }, created_at: legacy.created_at }]) {
+    const h = harness();
+    h.fetch('/api/v2/channels/channel', { ...channel, id: 77 });
+    const job = h.begin({ path: '/api/v2/channels/channel/videos' });
+    answer(h, h.requests[1], [bad]);
+    answer(h, h.requests[2], { data: [modern] });
+    assert.equal(job.replies[0].catalogueComplete, false);
+    assert.equal(JSON.parse(job.replies[0].body)[0].vod_id, modern.id);
+  }
+  for (const bad of [{ ...modern, start_time: '' }, { ...modern, start_time: 'not a time' },
+    { ...modern, start_time: '2026-11-31T21:42:54Z' }, { ...modern, id: {} }, { ...modern, channel_id: 78 }]) {
+    const h = harness(), job = h.begin({ path: '/api/v2/channels/channel/videos' });
+    answer(h, h.requests[0], [legacy]);
+    answer(h, h.requests[1], { data: [bad] });
+    assert.equal(job.replies[0].catalogueComplete, false);
+    assert.equal(JSON.parse(job.replies[0].body)[0].source, legacy.source);
+  }
+});
+
+test('a channel lookup with a different slug cannot populate the channel cache or supply video IDs', () => {
+  const h = harness(), path = '/api/v2/channels/channel/videos';
+  const job = h.begin({ path });
+  answer(h, h.requests[0], [vod]);
+  answer(h, h.requests[1], { id: 77, slug: 'other-channel' });
+  assert.equal(h.requests.length, 2);
+  assert.equal(job.replies.length, 1);
+  assert.equal(job.replies[0].catalogueComplete, false);
+  assert.equal(JSON.parse(job.replies[0].body)[0].source, vod.source);
+  assert.equal(h.channelIds.channel, undefined);
+});
+
+test('catalogue checks every legacy channel identity against the cached channel before merging', () => {
+  const modern = newVod('modern-id-9', '2026-11-30T21:42:54Z');
+  const missing = oldVod(1, '2026-11-28 18:05:00', { channel_id: undefined });
+  const foreign = oldVod(9, '2026-11-30 21:42:59', {
+    channel_id: undefined, channel: { id: 88 }, source: 'https://fixture.invalid/unrelated.m3u8'
+  });
+  for (const rows of [[foreign], [missing, foreign], [missing, { ...foreign, channel_id: 88, channel: undefined }]]) {
+    const h = harness();
+    h.fetch('/api/v2/channels/channel', { ...channel, id: 77 });
+    const job = h.begin({ path: '/api/v2/channels/channel/videos', compact: true });
+    answer(h, h.requests[2], { data: [modern] });
+    answer(h, h.requests[1], rows);
+    assert.equal(job.replies.length, 1);
+    assert.equal(job.replies[0].catalogueComplete, false);
+    const list = JSON.parse(job.replies[0].body);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, modern.id);
+    assert.equal(list[0].video, undefined);
+    assert.equal(list[0].source, '');
+    assert.notEqual(h.channelIds.channel?.id, 88);
+  }
+});
+
+test('catalogue checks every legacy channel identity after a cold lookup or list-derived ID', () => {
+  const modern = newVod('modern-id-9', '2026-11-30T21:42:54Z');
+  const matching = oldVod(3, '2026-11-28 18:05:00');
+  const missing = { ...matching, channel_id: undefined };
+  const foreign = oldVod(9, '2026-11-30 21:42:59', {
+    channel_id: undefined, channel: { id: 88 }, source: 'https://fixture.invalid/unrelated.m3u8'
+  });
+  for (const rows of [[foreign], [missing, foreign], [matching, foreign], [missing, { ...foreign, channel_id: 88, channel: undefined }]]) {
+    const h = harness(), job = h.begin({ path: '/api/v2/channels/channel/videos' });
+    answer(h, job.request, rows);
+    if (!rows[0].channel_id) {
+      assert.equal(h.requests[1].options.path, '/api/v2/channels/channel');
+      answer(h, h.requests[1], { id: 77, slug: 'channel' });
+    }
+    const latest = h.requests.at(-1);
+    assert.equal(latest.options.path, '/api/v1/channels/77/videos');
+    answer(h, latest, { data: [modern] });
+    assert.equal(job.replies[0].catalogueComplete, false);
+    const list = JSON.parse(job.replies[0].body);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, modern.id);
+    assert.equal(list[0].video, undefined);
+    assert.equal(list[0].source, '');
+  }
+});
+
+test('catalogue checks every legacy channel identity even when the modern endpoint fails', () => {
+  const h = harness();
+  h.fetch('/api/v2/channels/channel', { ...channel, id: 77 });
+  const job = h.begin({ path: '/api/v2/channels/channel/videos' });
+  answer(h, h.requests[1], [
+    oldVod(9, '2026-11-30 21:42:59', { channel_id: 88, source: 'https://fixture.invalid/unrelated.m3u8' }),
+    oldVod(3, '2026-11-28 18:05:00', { channel_id: undefined, channel: { id: 77 }, source: 'https://fixture.invalid/own.m3u8' })
+  ]);
+  answer(h, h.requests[2], {}, 503);
+  assert.equal(job.replies[0].catalogueComplete, false);
+  assert.deepEqual(JSON.parse(job.replies[0].body).map(row => row.id), [3]);
+  assert.equal(h.channelIds.channel, undefined);
+});
+
+test('failed channel lookup never mixes conflicting legacy channel IDs', () => {
+  const h = harness(), job = h.begin({ path: '/api/v2/channels/channel/videos' });
+  answer(h, job.request, [
+    oldVod(1, '2026-11-28 18:05:00', { channel_id: undefined }),
+    oldVod(2, '2026-11-28 18:06:00', { source: 'https://fixture.invalid/a.m3u8' }),
+    oldVod(3, '2026-11-28 18:07:00', { source: 'https://fixture.invalid/b.m3u8', channel_id: undefined, channel: { id: 88 } })
+  ]);
+  answer(h, h.requests[1], {}, 503);
+  assert.equal(job.replies[0].catalogueComplete, false);
+  assert.deepEqual(JSON.parse(job.replies[0].body), []);
+});
+
+test('phone submissions during import preserve the first request and allow retry after pickup', () => {
+  const h = harness(), token = '1234567890abcdef';
+  Object.assign(h.share, { server: {}, token });
+  function post(payload) {
+    const req = Object.assign(new EventEmitter(), { method: 'POST', url: '/' + token + '/restore' });
+    const res = { writeHead(code) { this.status = code; }, end(data) { this.body = JSON.parse(data); } };
+    h.shareHandler(req, res);
+    req.emit('data', Buffer.from(JSON.stringify(payload)));
+    req.emit('end');
+    return res;
+  }
+  function poll(state) {
+    let result;
+    h.handlers.sharePoll({ payload: { token, state }, respond(reply) { result = reply; } });
+    return result.inbox;
+  }
+  const first = { kind: 'names', data: ['first'] }, second = { kind: 'backup', data: { v: 1 } };
+  poll('adding');
+  assert.equal(post(first).body.ok, true);
+  assert.equal(poll('adding'), null);
+  const busy = post(second);
+  assert.equal(busy.status, 409);
+  assert.equal(busy.body.ok, false);
+  assert.match(busy.body.error, /try again/i);
+  assert.deepEqual(Array.from(poll('idle').data), first.data);
+  assert.equal(poll('idle'), null);
+  assert.equal(post(second).body.ok, true);
+  assert.equal(poll('idle').data.v, 1);
 });

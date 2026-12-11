@@ -73,22 +73,51 @@ var FREEZE_COOLDOWN_MS = 120000;  // at most one in-place reconnect per two minu
 
 /* Favorites, pins, and last watched */
 // The follow list exists only here, so a value that will not read back as a list
-// is set aside under '<key>.corrupt' before anything can write over it. The next
-// add or remove then starts clean without destroying the only copy.
-function lsGet(key) {
+// is set aside under '<key>.corrupt'. Mutating callers use strict reads so a
+// storage failure cannot turn a whole list into a new one containing one row.
+function lsGet(key, strict) {
   var raw = null;
-  try { raw = localStorage.getItem(key); } catch (e) { return []; }
+  try { raw = localStorage.getItem(key); } catch (e) { if (strict) throw e; return []; }
   if (raw === null) return [];
   var val;
   try { val = JSON.parse(raw); } catch (e) { val = undefined; }
   if (Array.isArray(val)) return val;
+  if (strict) throw new Error('Invalid saved list');
   if (val === null) return [];
   try { localStorage.setItem(key + '.corrupt', raw); } catch (e) {}
   return [];
 }
+// Prepare changes on private copies. Verify each write before publishing any
+// cache changes. If a later key fails (e.g. removing a pinned channel), undo
+// earlier writes in reverse order, preserving absent keys and the exact bytes.
+function saveLists(changes) {
+  var written = [];
+  try {
+    Object.keys(changes).forEach(function (key) {
+      var value = JSON.stringify(changes[key]), before = localStorage.getItem(key);
+      if (value === before || (before === null && value === '[]')) return;
+      localStorage.setItem(key, value);
+      written.push({ key: key, before: before });
+      if (localStorage.getItem(key) !== value) throw new Error('Channel save failed');
+    });
+  } catch (e) {
+    while (written.length) {
+      var old = written.pop();
+      try {
+        if (old.before === null) localStorage.removeItem(old.key);
+        else localStorage.setItem(old.key, old.before);
+      } catch (ignored) { favoritesMemo = pinnedMemo = null; }
+    }
+    return false;
+  }
+  if (changes['kicktv.added'] || changes['kicktv.removed']) favoritesMemo = null;
+  if (changes['kicktv.pinned']) pinnedMemo = changes['kicktv.pinned'].slice();
+  return true;
+}
 function lsSet(key, val) {
-  try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {}
-  if (key === 'kicktv.added' || key === 'kicktv.removed') favoritesMemo = null;
+  var changes = {};
+  changes[key] = val;
+  return saveLists(changes);
 }
 var favoritesMemo = null, favoritesMembership = Object.create(null);
 function getFavorites() {
@@ -104,43 +133,62 @@ function getFavorites() {
   return favs.slice();
 }
 function isFavorite(slug) { if (!favoritesMemo) getFavorites(); return favoritesMembership[slug] === true; }
-function addFavorite(slug) {
-  var added = lsGet('kicktv.added'), removed = lsGet('kicktv.removed');
-  var ri = removed.indexOf(slug);
-  if (ri !== -1) { removed.splice(ri, 1); lsSet('kicktv.removed', removed); }
-  if (added.indexOf(slug) === -1 && SEED_FAVORITES.indexOf(slug) === -1) {
-    added.push(slug); lsSet('kicktv.added', added);
+function addFavorites(slugs, pins, retryOrder) {
+  var added, removed, pinned;
+  try {
+    added = lsGet('kicktv.added', true);
+    removed = lsGet('kicktv.removed', true);
+    if (pins && pins.length) pinned = lsGet('kicktv.pinned', true);
+  } catch (e) { return false; }
+  slugs.forEach(function (slug) {
+    if (added.indexOf(slug) >= 0 || SEED_FAVORITES.indexOf(slug) >= 0) return;
+    // A retry fills its original gap before the next already-saved name.
+    // The order adjustment belongs to the same verified write as the add.
+    if (retryOrder) {
+      for (var i = retryOrder.indexOf(slug) + 1; i < retryOrder.length; i++) {
+        var at = added.indexOf(retryOrder[i]);
+        if (at >= 0) { added.splice(at, 0, slug); return; }
+      }
+    }
+    added.push(slug);
+  });
+  removed = removed.filter(function (slug) { return slugs.indexOf(slug) < 0; });
+  var changes = { 'kicktv.added': added, 'kicktv.removed': removed };
+  if (pinned) {
+    pins.forEach(function (slug) {
+      if (pinned.indexOf(slug) < 0 && (slugs.indexOf(slug) >= 0 || isFavorite(slug))) pinned.push(slug);
+    });
+    changes['kicktv.pinned'] = pinned;
   }
+  return saveLists(changes);
 }
+function addFavorite(slug) { return addFavorites([slug]); }
 function removeFavorite(slug) {
-  var added = lsGet('kicktv.added'), removed = lsGet('kicktv.removed');
-  var ai = added.indexOf(slug);
-  if (ai !== -1) { added.splice(ai, 1); lsSet('kicktv.added', added); }
-  if (SEED_FAVORITES.indexOf(slug) !== -1 && removed.indexOf(slug) === -1) {
-    removed.push(slug); lsSet('kicktv.removed', removed);
-  }
-  var pinned = getPinned(), pi = pinned.indexOf(slug);
-  if (pi !== -1) { pinned.splice(pi, 1); savePinned(pinned); }
+  var added, removed, pinned;
+  try {
+    added = lsGet('kicktv.added', true);
+    removed = lsGet('kicktv.removed', true);
+    pinned = lsGet('kicktv.pinned', true);
+  } catch (e) { return false; }
+  if (SEED_FAVORITES.indexOf(slug) !== -1 && removed.indexOf(slug) < 0) removed.push(slug);
+  function keep(s) { return s !== slug; }
+  return saveLists({ 'kicktv.added': added.filter(keep), 'kicktv.removed': removed,
+                     'kicktv.pinned': pinned.filter(keep) });
 }
-// isPinned is asked a few hundred times per sortOrder pass — twice per
-// comparison — so the parsed list is kept around rather than re-read and
-// re-parsed each time. Every write goes through savePinned, which is the whole
-// invalidation story: do not lsSet('kicktv.pinned', ...) anywhere else.
+// isPinned is asked hundreds of times per sort pass. Keep the cache read-only.
 var pinnedMemo = null;
 function getPinned() {
   if (!pinnedMemo) pinnedMemo = lsGet('kicktv.pinned');
   return pinnedMemo;
 }
-function savePinned(list) {
-  pinnedMemo = list;          // what we are about to persist is what readers should see
-  lsSet('kicktv.pinned', list);
-}
+function savePinned(list) { return lsSet('kicktv.pinned', list); }
 function isPinned(slug) { return getPinned().indexOf(slug) !== -1; }
 function togglePin(slug) {
-  var pinned = getPinned(), i = pinned.indexOf(slug);
+  var pinned;
+  try { pinned = lsGet('kicktv.pinned', true); } catch (e) { return null; }
+  var i = pinned.indexOf(slug);
   if (i === -1) pinned.push(slug); else pinned.splice(i, 1);
-  savePinned(pinned);
-  return i === -1; // true if we just pinned it, false if we just unpinned it
+  return savePinned(pinned) ? i === -1 : null;
 }
 function saveLast(slug) { try { localStorage.setItem('kicktv.last', slug); } catch (e) {} }
 function loadLast() { try { return localStorage.getItem('kicktv.last'); } catch (e) { return null; } }

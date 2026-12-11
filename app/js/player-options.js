@@ -256,6 +256,7 @@ function liveSeekKey(key, repeat) {
   liveSeekBy(key === KEY.LEFT ? -step : step);
 }
 function liveSeekBy(delta) {
+  cancelRecordingLookup();
   var p = livePositions();
   if (!p) return;
   if (liveSeek.base === null) liveSeek.base = p.cur;
@@ -300,6 +301,7 @@ function applyLiveSeek() {
 }
 // Put the picture at `target` seconds into the stream.
 function seekLiveTo(target) {
+  cancelRecordingLookup();
   var p = livePositions();
   if (!p || !state.current) return;
   if (p.edge - target <= LIVE_EDGE_SLACK_SEC) { goLive(); return; }
@@ -319,8 +321,7 @@ function seekLiveTo(target) {
 // a live picture that was paused or has drifted behind.
 function goLive() {
   resetLiveSeek();
-  liveRecordingSession++;        // a recording lookup still in flight must not land after this
-  if (liveRecordingPending) { liveRecordingPending = false; setBanner(''); }
+  cancelRecordingLookup();
   if (state.vod && state.vod.liveRewind) { exitVod(); return; }   // exitVod plays vodReturn
   if (!state.current) return;
   var video = document.getElementById('video');
@@ -331,15 +332,27 @@ function goLive() {
   if (liveBarVisible()) drawLiveBar();
 }
 var liveRecordingSession = 0, liveRecordingPending = false;
+var recordingCancel = null;
+function cancelRecordingLookup() {
+  if (!liveRecordingPending) return;
+  liveRecordingSession++;
+  liveRecordingPending = false;
+  var cancel = recordingCancel;
+  recordingCancel = null;
+  setBanner('');
+  if (typeof cancel === 'function') cancel();
+  else if (cancel && cancel.cancel) cancel.cancel();
+}
 function openLiveRecording(slug, wallMs) {
+  cancelRecordingLookup();
   var c = state.channels[slug];
   if (!c || !c.live) return;
   var ses = ++liveRecordingSession, session = PB.session;
   liveRecordingPending = true;
   setBanner('Switching to VOD...');
-  serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
+  var cancel = serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
     if (ses !== liveRecordingSession) return;
-    liveRecordingPending = false;
+    liveRecordingPending = false; recordingCancel = null;
     if (state.current !== slug || state.vod || session !== PB.session) return;
     setBanner('');
     var list = Array.isArray(data) ? data : ((data && data.data) || []);
@@ -362,6 +375,7 @@ function openLiveRecording(slug, wallMs) {
       recStartMs: recStart
     });
   }, { priority: 0 });
+  if (ses === liveRecordingSession && liveRecordingPending) recordingCancel = cancel;
 }
 // A rewound recording is a snapshot of the stream as it was when loaded. Reaching
 // its end either means there is more by now (load it again and carry on) or that

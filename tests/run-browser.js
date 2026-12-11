@@ -7,7 +7,7 @@ const http = require('http');
 const cp = require('child_process');
 const root = path.resolve(__dirname, '..');
 const selected = process.argv.slice(2).filter(a => !a.startsWith('--'));
-const suites = selected.length ? selected : ['backup', 'import', 'phoneadd', 'library', 'autoplay', 'flows', 'settingscontrols', 'chatfollow', 'chatevents', 'chatlayout', 'headerfocus', 'details', 'settings', 'app', 'hotpaths', 'grid', 'visual', 'livebar', 'sleep', 'fixes', 'fixes2', 'vodplayback'];
+const suites = selected.length ? selected : ['backup', 'import', 'phoneadd', 'library', 'autoplay', 'flows', 'settingscontrols', 'chatfollow', 'chatevents', 'chatlayout', 'headerfocus', 'details', 'settings', 'app', 'hotpaths', 'grid', 'visual', 'livebar', 'sleep', 'fixes', 'fixes2', 'vodplayback', 'startup', 'storage', 'catalogue'];
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'kick-ui-browser-'));
 const artifacts = process.env.TEST_ARTIFACTS_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'kick-ui-results-'));
 fs.mkdirSync(artifacts, { recursive: true });
@@ -33,7 +33,10 @@ const server = http.createServer((req, res) => {
         .replace('<script src="favorites.js"></script>', '')
         .replace('</body>', suites.map(s => '<script src="/tests/' + s + '-browser.js"></script>').join('\n') + '</body>');
     } else if (url.pathname === '/app/app.js') {
-      data = data.toString().replace(/\(function boot\(\) \{[\s\S]*$/, '');
+      // Most suites initialize a small fixture. The startup suite exercises
+      // the complete boot function after seeding storage and transport.
+      data = data.toString().replace(/\(function boot\(\) \{[\s\S]*$/, boot =>
+        'window.fixtureBoot = function () {\n' + boot + '\n};');
     }
     res.setHeader('Content-Type', file.endsWith('.html') ? 'text/html' : file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'application/javascript' : 'application/json');
     res.end(data);
@@ -92,7 +95,7 @@ const server = http.createServer((req, res) => {
     const testName = 'run' + suite[0].toUpperCase() + suite.slice(1) + 'Tests';
     let checks = [], error = null;
     try { checks = await evaluate(`(async function () {
-      fixtureInit();
+      if (${JSON.stringify(suite)} !== 'startup') fixtureInit();
       var checks = window.fixtureChecks = [];
       function assert(condition, message) { if (!condition) throw new Error(message); checks.push(message); }
       await window[${JSON.stringify(testName)}](assert);

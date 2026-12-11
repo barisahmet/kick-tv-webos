@@ -338,7 +338,6 @@ var ChatWindow = (function () {
       if (following) unread = 0;
       updateJump();
       updateAutoLive();
-      if (window.UIImages) UIImages.scanSoon(el('chat-messages'));   // one pass per frame, however many scrolls
     });
     // A slow-loading emote may grow an older row after the initial append.
     box.addEventListener('load', followTail, true);

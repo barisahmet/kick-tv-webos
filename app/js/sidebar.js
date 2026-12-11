@@ -86,6 +86,7 @@ function closeSidebar() {
   if (sidebarRevealFrame !== null) { cancelAnimationFrame(sidebarRevealFrame); sidebarRevealFrame = null; }
   if (!state.sidebarOpen) return;
   state.sidebarOpen = false;
+  if (state.vod) stopPreviewQueue();
   state.backOpenedSidebar = false;   // however this list closed, the exit is no longer armed
   document.getElementById('sidebar').className = '';
   document.getElementById('player').classList.remove('sidecollapse');
@@ -471,15 +472,28 @@ function prunePreviews(keep) {
    and they all share one idle slot in the request queue, so asking for every
    channel at once left the ones at the back of the queue no time at all. */
 var previewWarmLast = 0;
-var previewWarmQueue = [], previewWarmBusy = false;
+var previewWarmQueue = [], previewWarmBusy = false, stopWarm = null;
+function canWarmPreviews() {
+  if (!state.ready || document.hidden || saver.on) return false;
+  return !state.vod || state.sidebarOpen || (typeof chpop !== 'undefined' && chpop.open);
+}
+function stopPreviewQueue() {
+  previewWarmQueue = [];
+  if (stopWarm) stopWarm();
+  previewWarmBusy = false; stopWarm = null; previewWarmLast = 0;
+}
 function warmNextPreview() {
+  stopWarm = null;
+  if (!canWarmPreviews()) { stopPreviewQueue(); return; }
   var slug = previewWarmQueue.shift();
   if (!slug) { previewWarmBusy = false; return; }
   previewWarmBusy = true;
-  fetchPreviewUrl(slug, warmNextPreview);     // called back however the lookup ends
+  var answered = false;
+  var cancel = fetchPreviewUrl(slug, function () { answered = true; warmNextPreview(); });
+  if (!answered) stopWarm = cancel;
 }
 function warmPreviews(force) {
-  if (!state.ready || document.hidden || saver.on) return;
+  if (!canWarmPreviews()) { stopPreviewQueue(); return; }
   if (!force && Date.now() - previewWarmLast < PREVIEW_REFRESH_MS - 5000) return;
   previewWarmLast = Date.now();
   var targets = previewTargets();
@@ -499,6 +513,21 @@ function warmPreviews(force) {
   });
   if (!previewWarmBusy) warmNextPreview();
 }
+function suspendPreviews() {
+  cancelBrowsePeek();
+  stopPreviewQueue();
+  sidePreviewCard.cancel();
+  chpopPreviewCard.cancel();
+}
+window.addEventListener('visibilitychange', function () {
+  if (document.hidden) suspendPreviews();
+  else if (state.ready && !saver.on) {
+    if (state.sidebarOpen) scheduleSidePreview();
+    if (chpop.open) chpopPreviewCard.update();
+    if (browse.open) scheduleBrowsePeek();
+    warmPreviews(false);
+  }
+}, true);
 // Opening a list forces a pass over anything stale (the timer may be up to a
 // minute away); fresh frames are left alone, so this costs nothing when warm.
 function prefetchSidePreviews() { warmPreviews(true); }
@@ -777,6 +806,7 @@ function renderSidebar(focusKey) {
 
   var list = document.getElementById('fav-list');
   var nextRows = Object.create(null), structureChanged = !sideLayout, textChanged = false;
+  var firstRun;
   state.sideItems.forEach(function (item, index) {
     var key = item.type + ':' + (item.slug || '');
     var row = sideRows[key];
@@ -836,7 +866,10 @@ function renderSidebar(focusKey) {
       if (setSideText(mid.children[0], c.name)) textChanged = true;
       if (c.live) {
         if (setSideSub(mid.children[1], c.category || 'Live', c.title ? ' · ' + c.title : '')) textChanged = true;
-      } else if (setSideSub(mid.children[1], '', offlineLabel(slug))) textChanged = true;
+      } else {
+        if (!firstRun) firstRun = getFirstRun();
+        if (setSideSub(mid.children[1], '', offlineLabel(slug, firstRun))) textChanged = true;
+      }
 
       var info = row.children[2];
       var infoHtml = '';
@@ -920,12 +953,16 @@ function askRemove(slug) {
   setMode('confirm');
 }
 function confirmYes() {
-  var a = pendingAction; pendingAction = null;
+  var a = pendingAction;
+  if (a && a.type === 'remove' && state.channels[a.slug] && !removeFavorite(a.slug)) {
+    document.getElementById('confirm-text').textContent = 'Could not remove ' + state.channels[a.slug].name + '. Your channels are unchanged.';
+    document.getElementById('confirm-yes').textContent = 'Retry';
+    return;
+  }
+  pendingAction = null;
   setMode('player');
-  if (!a) return;
-  if (a.type === 'remove' && state.channels[a.slug]) {
+  if (a && a.type === 'remove' && state.channels[a.slug]) {
     var name = state.channels[a.slug].name;
-    removeFavorite(a.slug);
     // Still playing: it stays in the list as a temporary row, with its add button.
     if (a.slug === state.current && !state.vod) state.tempChannel = a.slug;
     toast('Removed ' + name);
@@ -948,6 +985,7 @@ function togglePinFocused() {
   var item = state.sideItems[state.sideFocus];
   if (!item || item.type !== 'chan') return;
   var nowPinned = togglePin(item.slug);
+  if (nowPinned === null) { toast('Could not save pin. Try again.'); return; }
   toast((nowPinned ? 'Pinned ' : 'Unpinned ') + state.channels[item.slug].name);
   sortOrder(currentFavoritesWithData());          // a pin only reorders; no network needed
   if (state.sidebarOpen) renderSidebar(item.slug);
@@ -957,7 +995,7 @@ function togglePinFocused() {
 function addTempToFavorites() {
   var slug = state.tempChannel;
   if (!slug) return;
-  addFavorite(slug);
+  if (!addFavorite(slug)) { toast('Could not save ' + slug + '. Try again.'); return; }
   state.tempChannel = null;
   toast('Added ' + (state.channels[slug] ? state.channels[slug].name : slug));
   // It is playing, so its data is as fresh as it gets: sorting it in is local.

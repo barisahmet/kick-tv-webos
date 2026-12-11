@@ -74,7 +74,10 @@ var REQUEST_DEADLINE_MS = 11000;
 var MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 // host is for the one request that is not Kick's (see sevenTv below).
-function kickGet(path, cb, postBody, host) {
+function kickGet(path, cb, postBody, host, operation) {
+  var remaining = operation ? operation.until - Date.now() : REQUEST_DEADLINE_MS;
+  if (operation && operation.finished) return;
+  if (remaining <= 0) { cb('timeout'); return; }
   // One answer per request, whatever happens. The request and the response are
   // separate event sources and an abort can fire both, so without this guard a
   // single fetch could respond twice on the same Luna message.
@@ -83,9 +86,10 @@ function kickGet(path, cb, postBody, host) {
     if (settled) return;
     settled = true;
     if (deadline) clearTimeout(deadline);
-    cb(err, status, body);
+    if (!operation || !operation.finished) cb(err, status, body);
   }
   function giveUp(reason) {
+    if (settled) return;
     finish(reason);
     if (req) { try { req.abort(); } catch (e) {} }
   }
@@ -113,7 +117,8 @@ function kickGet(path, cb, postBody, host) {
     finish(String(e && e.message || e));
     return;
   }
-  deadline = setTimeout(function () { giveUp('timeout'); }, REQUEST_DEADLINE_MS);
+  if (operation) operation.abort.push(function () { giveUp('cancelled'); });
+  deadline = setTimeout(function () { giveUp('timeout'); }, remaining);
   function onResponse(res) {
     res.setEncoding('utf8');   // decode across chunk boundaries so a split emoji cannot corrupt the JSON
     var body = '', bytes = 0;
@@ -141,9 +146,35 @@ function kickGet(path, cb, postBody, host) {
     });
   }
   req.on('error', function (e) { finish(String(e && e.message || e)); });
-  req.setTimeout(10000, function () { req.abort(); });
+  req.setTimeout(Math.min(remaining, 10000), function () { giveUp('aborted'); });
   if (postBody) req.end(postBody);
 }
+
+// All lookups for one catalogue or playlist share the same budget, including
+// time already spent starting the service on a cold TV. Cancellation also
+// releases in-flight sockets when the last UIWork listener leaves.
+var activeOperations = Object.create(null);
+function beginOperation(message) {
+  var payload = message.payload || {}, id = payload.operationId;
+  var until = Date.now() + REQUEST_DEADLINE_MS;
+  if (typeof payload.deadline === 'number') until = Math.min(until, payload.deadline);
+  var op = { until: until, abort: [], finished: false };
+  if (typeof id === 'string' && /^[a-z0-9-]{1,64}$/.test(id)) activeOperations[id] = op;
+  op.respond = function (answer) {
+    if (op.finished) return;
+    op.finished = true;
+    if (typeof id === 'string' && activeOperations[id] === op) delete activeOperations[id];
+    op.abort.forEach(function (stop) { stop(); });
+    message.respond(answer);
+  };
+  return op;
+}
+service.register('cancelOperation', function (message) {
+  var id = message.payload && message.payload.operationId;
+  var op = typeof id === 'string' && activeOperations[id];
+  if (op) op.respond({ ok: false, error: 'cancelled' });
+  message.respond({ ok: true });
+});
 
 // Projection is opt-in and limited to endpoints whose payloads the app consumes.
 // Keep absent properties absent, nulls null, and wrapper/array shapes unchanged.
@@ -225,7 +256,15 @@ function compactResponse(path, body) {
    count are kept. Resume points and watched marks are keyed by those ids, so
    this keeps them. */
 var VIDEOS_PATH = /^\/api\/v2\/channels\/([^/?#]+)\/videos$/;
-var channelIds = {};             // slug -> Kick channel id; the new list is by id
+var channelIds = Object.create(null), channelIdOrder = [];
+function cacheChannelId(slug, id) {
+  if (!validChannelId(id) || !/^[A-Za-z0-9_-]{1,64}$/.test(slug)) return;
+  var at = channelIdOrder.indexOf(slug);
+  if (at !== -1) channelIdOrder.splice(at, 1);
+  channelIdOrder.push(slug);
+  channelIds[slug] = { id: id, at: Date.now() };
+  if (channelIdOrder.length > 256) delete channelIds[channelIdOrder.shift()];
+}
 var VOD_MATCH_MS = 120000;       // the two lists' start times differ by a few seconds
 function kickTimeOf(iso) {
   var m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(iso || '');
@@ -289,41 +328,110 @@ function mergeVideoLists(items, legacyList) {
   for (i = 0; i < out.length; i++) delete out[i]._startMs;
   return out;
 }
-function channelVideos(path, slug, respond) {
+// A malformed time can prevent a legacy/current identity match. Date.UTC
+// normalizes impossible dates, so verify the components round-trip too.
+function validRecordingTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]00:00)?$/.test(value)) return false;
+  var ms = kickTimeMs(value);
+  return ms > 0 && new Date(ms).toISOString().slice(0, 19) === value.slice(0, 19).replace(' ', 'T');
+}
+function validLegacyIdentity(v) {
+  var video = v.video;
+  if (video != null && (typeof video !== 'object' || Array.isArray(video))) return false;
+  var ids = [v.id, v.uuid, video && video.id, video && video.uuid], seen = false;
+  for (var i = 0; i < ids.length; i++) {
+    var id = ids[i];
+    if (id == null) continue;
+    if (!validChannelId(id) && !(typeof id === 'string' && /^[0-9a-zA-Z_-]{1,128}$/.test(id))) return false;
+    seen = true;
+  }
+  return seen;
+}
+function matchesChannel(slug, value) {
+  return typeof value === 'string' && value.toLowerCase() === slug.toLowerCase();
+}
+function validRecordChannel(v, slug, id) {
+  if (v.channel_id != null && (!validChannelId(v.channel_id) || (id && v.channel_id !== id))) return false;
+  if (v.channel && v.channel.slug != null && !matchesChannel(slug, v.channel.slug)) return false;
+  if (v.channel && v.channel.id != null && (!validChannelId(v.channel.id) ||
+      (id && v.channel.id !== id) || (v.channel_id && v.channel.id !== v.channel_id))) return false;
+  return true;
+}
+function channelVideos(path, slug, respond, operation) {
   var legacy = null, legacyStatus = 0, legacyBody = '', legacyErr = null, latest = null, waiting = 2;
+  var legacyValid = false, latestValid = false;
+  var saved = channelIds[slug], known = saved && Date.now() - saved.at < 300000 && saved.id;
+  var effectiveId = known;
   function done() {
     if (--waiting) return;
-    var list = Array.isArray(legacy) ? legacy : [];
-    if (latest) { respond(null, 200, JSON.stringify(mergeVideoLists(latest, list))); return; }
-    // The new list was unreachable: say what the old one said, unchanged.
-    if (legacyErr) respond(legacyErr); else respond(null, legacyStatus, legacyBody);
+    // The slug lookup can finish after the legacy list. Check every identity
+    // against the ID actually used for the modern request before matching times.
+    if (legacy && !effectiveId) {
+      // Without an authoritative ID, a mixed reply has no safe winner.
+      var firstId = null;
+      var mixed = legacy.some(function (record) {
+        var id = record.channel_id || (record.channel && record.channel.id);
+        if (!id) return false;
+        if (!firstId) firstId = id;
+        return id !== firstId;
+      });
+      if (mixed) { legacy = []; legacyBody = '[]'; legacyValid = false; }
+    }
+    if (legacy && effectiveId) {
+      var matching = legacy.filter(function (v) { return validRecordChannel(v, slug, effectiveId); });
+      if (matching.length !== legacy.length) {
+        legacyValid = false; legacy = matching; legacyBody = JSON.stringify(legacy);
+        // A recycled slug needs fresh confirmation on the next request.
+        if (known && channelIds[slug] === saved) delete channelIds[slug];
+      }
+    }
+    if (latest) {
+      respond(null, 200, JSON.stringify(mergeVideoLists(latest, legacy || [])), legacyValid && latestValid);
+      return;
+    }
+    // Preserve the old endpoint's payload shape, even on partial success.
+    // Missing records in this answer are never evidence of deletion.
+    if (legacyErr) respond(legacyErr); else respond(null, legacyStatus, legacyBody, false);
   }
   function fetchLatest(id) {
+    effectiveId = id;
     kickGet('/api/v1/channels/' + id + '/videos', function (err, status, body) {
       var data = !err && status === 200 ? parseJson(body) : null;
-      if (data && Array.isArray(data.data)) latest = data.data;
+      if (data && Array.isArray(data.data)) {
+        latest = data.data.filter(function (v) {
+          return v && typeof v.id === 'string' && /^[0-9A-Za-z-]{8,64}$/.test(v.id) &&
+            validRecordingTime(v.start_time) && validRecordChannel(v, slug, id);
+        });
+        latestValid = latest.length === data.data.length;
+      }
       done();
-    }, null, 'web.kick.com');
+    }, null, 'web.kick.com', operation);
   }
-  // The channel id comes from the old list itself, or from a channel lookup when
-  // that list is empty. Once known it is kept, so later lists fetch both at once.
   function lookUpId() {
-    var fromList = list0() && list0().channel_id;
-    if (validChannelId(fromList)) { channelIds[slug] = fromList; fetchLatest(fromList); return; }
+    var fromList = legacy && legacy[0] && legacy[0].channel_id;
+    if (validChannelId(fromList)) { cacheChannelId(slug, fromList); fetchLatest(fromList); return; }
     if (legacyStatus === 404) { done(); return; }
     kickGet('/api/v2/channels/' + slug, function (err, status, body) {
       var channel = !err && status === 200 ? parseJson(body) : null;
-      if (channel && validChannelId(channel.id)) { channelIds[slug] = channel.id; fetchLatest(channel.id); } else done();
-    });
+      if (channel && validChannelId(channel.id) && matchesChannel(slug, channel.slug)) {
+        cacheChannelId(slug, channel.id);
+        fetchLatest(channel.id);
+      } else done();
+    }, null, null, operation);
   }
-  function list0() { return Array.isArray(legacy) ? legacy[0] : null; }
-  var known = channelIds[slug];
   kickGet(path, function (err, status, body) {
     legacyErr = err; legacyStatus = status; legacyBody = body;
-    legacy = !err && status === 200 ? parseJson(body) : null;
-    if (!known) lookUpId();      // settles the second half, now or later
+    var data = !err && status === 200 ? parseJson(body) : null;
+    if (Array.isArray(data)) {
+      legacy = data.filter(function (v) {
+        return v && validLegacyIdentity(v) && validRecordingTime(v.created_at) && validRecordChannel(v, slug, null);
+      });
+      legacyValid = legacy.length === data.length;
+      if (!legacyValid) legacyBody = JSON.stringify(legacy);
+    }
+    if (!known) lookUpId();
     done();
-  });
+  }, null, null, operation);
   if (known) fetchLatest(known);
 }
 function validChannelId(id) { return typeof id === 'number' && id > 0 && Math.floor(id) === id && id <= 9007199254740991; }
@@ -339,13 +447,22 @@ service.register('fetch', function (message) {
     message.respond({ ok: false, error: 'bad path' });
     return;
   }
-  function reply(err, status, body) {
-    if (err) message.respond({ ok: false, error: err });
-    else message.respond({ ok: true, status: status,
-      body: message.payload.compact === true && status === 200 ? compactResponse(path, body) : body });
-  }
   var videos = VIDEOS_PATH.exec(path);
-  if (videos) channelVideos(path, videos[1], reply);
+  var channel = /^\/api\/v2\/channels\/([A-Za-z0-9_-]+)$/.exec(path);
+  var operation = videos ? beginOperation(message) : null;
+  function reply(err, status, body, complete) {
+    if (channel && !err && status === 200) {
+      var data = parseJson(body);
+      if (data && matchesChannel(channel[1], data.slug)) {
+        cacheChannelId(channel[1], data.id);
+      }
+    }
+    var result = err ? { ok: false, error: err } : { ok: true, status: status,
+      body: message.payload.compact === true && status === 200 ? compactResponse(path, body) : body };
+    if (operation) { result.catalogueComplete = complete === true; operation.respond(result); }
+    else message.respond(result);
+  }
+  if (videos) channelVideos(path, videos[1], reply, operation);
   else kickGet(path, reply);
 });
 
@@ -390,22 +507,23 @@ service.register('vodPlayback', function (message) {
   var id = message.payload && message.payload.id, slug = message.payload && message.payload.slug;
   if (typeof id !== 'string' || !/^[0-9A-Za-z-]{8,64}$/.test(id)) { message.respond({ ok: false, error: 'bad video id' }); return; }
   if (typeof slug !== 'string' || !/^[0-9A-Za-z_-]{1,64}$/.test(slug)) slug = '';
+  var operation = beginOperation(message);
   kickGet('/api/v1/stream/' + id + '/playback', function (err, status, body) {
-    if (err || status !== 200) { message.respond({ ok: !err, status: status, error: err || undefined, body: body }); return; }
+    if (err || status !== 200) { operation.respond({ ok: !err, status: status, error: err || undefined, body: body }); return; }
     var data = parseJson(body), url = data && data.playback_url && data.playback_url.vod;
-    if (!httpUrl(url)) { message.respond({ ok: true, status: 404, body: body }); return; }
+    if (!httpUrl(url)) { operation.respond({ ok: true, status: 404, body: body }); return; }
     url = url.trim();
     var m = /^https:\/\/([a-z0-9.-]+\.kick\.com)(\/[\x21-\x7e]*)$/i.exec(url);
     // Anywhere but Kick: no TLS disguise needed, so let the player load it itself.
-    if (!m) { message.respond({ ok: true, status: 200, body: JSON.stringify({ url: url }) }); return; }
+    if (!m) { operation.respond({ ok: true, status: 200, body: JSON.stringify({ url: url }) }); return; }
     kickGet(m[2], function (err2, status2, text) {
       if (err2 || status2 !== 200 || !/^\s*#EXTM3U/.test(text || '')) {
-        message.respond({ ok: !err2, status: err2 ? undefined : (status2 === 200 ? 502 : status2), error: err2 || undefined });
+        operation.respond({ ok: !err2, status: err2 ? undefined : (status2 === 200 ? 502 : status2), error: err2 || undefined });
         return;
       }
-      message.respond({ ok: true, status: 200, body: JSON.stringify({ url: url, manifest: absolutePlaylist(text, url) }) });
-    }, null, m[1]);
-  }, vodPlaybackBody(id, slug));
+      operation.respond({ ok: true, status: 200, body: JSON.stringify({ url: url, manifest: absolutePlaylist(text, url) }) });
+    }, null, m[1], operation);
+  }, vodPlaybackBody(id, slug), null, operation);
 });
 
 // Kick rotates chat credentials independently of app releases. Ask for the
@@ -830,6 +948,14 @@ function shareHandler(req, res) {
       if (!body || (body.kind !== 'backup' && body.kind !== 'names') || body.data === undefined) {
         json(400, { ok: false, error: 'unknown request' }); return;
       }
+      // Two uploads can finish between polls, especially during a long import.
+      // Only acknowledge work the TV can still collect in this session.
+      if (!share.server || parts[1] !== share.token) {
+        json(410, { ok: false, error: 'Session ended. Scan the TV code again.' }); return;
+      }
+      if (share.inbox) {
+        json(409, { ok: false, error: 'Another request is waiting. Try again after the TV picks it up.' }); return;
+      }
       share.inbox = { kind: body.kind, data: body.data, at: Date.now() };
       json(200, { ok: true });
     });
@@ -867,6 +993,7 @@ service.register('shareStart', function (message) {
   if (typeof p.token !== 'string' || !/^[A-Za-z0-9]{12,64}$/.test(p.token) || typeof p.backup !== 'string') {
     message.respond({ ok: false, error: 'bad request' }); return;
   }
+  if (share.token !== p.token) share.inbox = null;
   share.token = p.token;
   share.backup = p.backup;
   share.names = Array.isArray(p.names) ? p.names.slice(0, 2000).map(String) : [];

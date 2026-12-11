@@ -13,6 +13,7 @@ document.addEventListener('keydown', function (e) {
     if (k === KEY.BACK || k === KEY.STOP) armOrExit();
     return;
   }
+  cancelStartupChoice();
   if (vodNext.open) { e.preventDefault(); vodNextKey(k); return; }
   if (raid.open) { e.preventDefault(); raidKey(k); return; }
   if (state.vod && vodPointerHover) {
@@ -186,9 +187,9 @@ document.addEventListener('keydown', function (e) {
     return;
   }
   // Transport keys mean the same thing whether or not the list is open.
-  if (k === KEY.PAUSE) { try { video.pause(); } catch (e2) {} return; }
+  if (k === KEY.PAUSE) { try { PB.userPaused = true; video.pause(); } catch (e2) {} return; }
   if (k === KEY.PLAY) { playVideo(video); return; }
-  if (k === KEY.PLAYPAUSE) { if (video.paused) playVideo(video); else { try { video.pause(); } catch (e3) {} } return; }
+  if (k === KEY.PLAYPAUSE) { if (video.paused) playVideo(video); else { try { PB.userPaused = true; video.pause(); } catch (e3) {} } return; }
   if (k === KEY.STOP) { if (state.vod) exitVod(); else armOrExit(); return; }
   if (state.sidebarOpen) {
     resetIdle();
@@ -249,6 +250,7 @@ document.addEventListener('keydown', function (e) {
   if (state.current && liveBar.focused && liveBarVisible()) {
     if (k === KEY.LEFT || k === KEY.RIGHT) { liveSeekKey(k, e.repeat); return; }
     if (k === KEY.BACK) {
+      cancelRecordingLookup();
       resetLiveSeek();
       document.getElementById('overlay').className = 'hidden';
       clearTimeout(overlayTimer);
@@ -874,6 +876,7 @@ function browseCardFromEvent(e) {
     e.preventDefault(); e.stopPropagation();
     resetLiveSeek();
     liveTrackRect = tr;
+    cancelRecordingLookup();
     liveBar.dragTarget = liveTrackTarget(e.clientX);
     clearTimeout(overlayTimer);
     clearTimeout(state.idleTimer);            // the list must not close mid-drag
@@ -1033,8 +1036,8 @@ function browseCardFromEvent(e) {
   document.addEventListener('wheel', function () { markInput(); });
   // A click or the wheel answers the sleep timer's warning as a button does. Caught
   // on the way down, because the chat window keeps its own pointer events to itself.
-  document.addEventListener('mousedown', function () { sleepKeepWatching(); }, true);
-  document.addEventListener('wheel', function () { sleepKeepWatching(); }, true);
+  document.addEventListener('mousedown', function () { if (state.ready) cancelStartupChoice(); sleepKeepWatching(); }, true);
+  document.addEventListener('wheel', function () { if (state.ready) cancelStartupChoice(); sleepKeepWatching(); }, true);
 })();
 
 /* Watching the video element for trouble */

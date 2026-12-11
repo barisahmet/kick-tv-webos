@@ -253,8 +253,9 @@ function addChannelBySlug(raw) {
   var ses = add.session;
   apiGet(slug, function (err, data) {
     if (err) { toast(err === 404 ? 'No channel named "' + slug + '"' : 'Kick API unreachable'); return; }
-    state.channels[slug] = normalize(slug, data);
-    addFavorite(slug);
+    var channel = normalize(slug, data);
+    if (!addFavorite(slug)) { toast('Could not save ' + slug + '. Press OK to retry.'); return; }
+    state.channels[slug] = channel;
     toast('Added ' + state.channels[slug].name);
     var wasAdd = state.mode === 'add' && add.session === ses;   // never touch a newer dialog
     if (wasAdd) {                         // only touch the dialog if it is still the one on screen

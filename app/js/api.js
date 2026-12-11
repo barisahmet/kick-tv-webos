@@ -2,15 +2,34 @@
 /* Talking to Kick */
 // The background service (Luna on LG, a local web service on Samsung; see
 // platform.js). cb(null, data) with Kick's parsed answer, or cb(error).
+var serviceSequence = 0;
 function serviceRequest(method, payload, cb) {
-  return Platform.call(method, payload, 12000, function (err, msg) {
-    if (err) { cb(err); return; }
+  var videos = method === 'fetch' && /\/videos$/.test(payload.path);
+  var bounded = videos || method === 'vodPlayback', settled = false;
+  if (bounded) {
+    payload.operationId = Date.now().toString(36) + '-' + (++serviceSequence).toString(36);
+    payload.deadline = Date.now() + 11000;
+  }
+  function stop() {
+    if (cancel) cancel();
+    if (bounded) Platform.call('cancelOperation', { operationId: payload.operationId }, 1200, function () {});
+  }
+  var cancel = Platform.call(method, payload, 12000, function (err, msg) {
+    if (settled) return;
+    settled = true;
+    if (err) { if (err === 'timeout') stop(); cb(err); return; }
+    var r, value;
     try {
-      var r = JSON.parse(msg);
-      if (r.ok && r.status === 200) cb(null, JSON.parse(r.body));
-      else cb(r.status || r.error || 'service');
-    } catch (e) { cb('parse'); }
+      r = JSON.parse(msg);
+      if (r.ok && r.status === 200) value = JSON.parse(r.body);
+      else err = r.status || r.error || 'service';
+      // A Samsung direct fallback (or an older service) only knows about
+      // the legacy endpoint. Its list can never prove a recording was deleted.
+      if (videos && Array.isArray(value)) value.cataloguePartial = r.catalogueComplete !== true;
+    } catch (e) { err = 'parse'; }
+    cb(err || null, value);
   });
+  return function () { if (!settled) { settled = true; stop(); } };
 }
 function serviceTransport(path, cb, options) {
   return serviceRequest('fetch', { path: path, compact: !(options && options.compact === false) }, cb);
@@ -29,8 +48,10 @@ function xhrGet(slug, cb) {
   xhr.setRequestHeader('Accept', 'application/json');
   xhr.timeout = 10000;
   xhr.onload = function () {
-    if (xhr.status === 200) { try { cb(null, JSON.parse(xhr.responseText)); return; } catch (e) {} }
-    cb(xhr.status || 'parse');
+    if (xhr.status !== 200) { cb(xhr.status || 'network'); return; }
+    var data;
+    try { data = JSON.parse(xhr.responseText); } catch (e) { cb('parse'); return; }
+    cb(null, data);
   };
   xhr.onerror = xhr.ontimeout = function () { cb('network'); };
   xhr.send();
@@ -40,7 +61,7 @@ function xhrGet(slug, cb) {
 function apiGet(slug, cb, options) {
   options = options || { priority: 0 };
   var path = '/api/v2/channels/' + encodeURIComponent(slug);
-  function usable(err, data) { return !err && data && typeof data === 'object'; }
+  function usable(err, data) { return !err && data && typeof data === 'object' && !Array.isArray(data); }
   serviceGet(path, function (err, data) {
     if (usable(err, data)) { cb(null, data); return; }
     if (err === 404) { cb(404); return; }
@@ -60,7 +81,7 @@ function normalize(slug, raw) {
   var live = raw.livestream && raw.livestream.is_live;
   var cats = live && raw.livestream.categories;
   return {
-    slug: slug,
+    slug: slug, checkedAt: Date.now(),
     channelId: raw.id || null,
     name: (raw.user && raw.user.username) || slug,
     avatar: (raw.user && raw.user.profile_pic) || null,
@@ -115,10 +136,11 @@ function logError(e) { try { console.error(e && e.stack ? e.stack : e); } catch 
 function currentFavoritesWithData() {
   return getFavorites().filter(function (s) { return !!state.channels[s]; });
 }
-function fetchFavorites(done, liveOnly) {
+function fetchFavorites(done, liveOnly, progress, options) {
   done = done || function () {};
   if (fetchInFlight) {
-    if (!fetchFollowUp) fetchFollowUp = [];
+    if (!fetchFollowUp) { fetchFollowUp = []; fetchFollowUp.staleOnly = true; }
+    if (!options || !options.staleOnly) fetchFollowUp.staleOnly = false;
     fetchFollowUp.push(done);          // wants data fresher than the pass underway
     return;
   }
@@ -127,17 +149,17 @@ function fetchFavorites(done, liveOnly) {
     fetchInFlight = false;             // first, so a throwing callback can never wedge refreshes
     try { done(); } catch (e) { logError(e); }
     prepareSidebarSoon();
-    warmPreviews(false);               // newly live channels get a frame within the minute
+    if (!options || !options.staleOnly) warmPreviews(false);
     var queued = fetchFollowUp;
     fetchFollowUp = null;
     if (queued && queued.length) {
-      fetchFavorites(function () {     // follow-up passes are always full
+      fetchFavorites(function () {     // a full refresh takes precedence over import work
         for (var i = 0; i < queued.length; i++) { try { queued[i](); } catch (e) { logError(e); } }
-      });
+      }, false, null, { staleOnly: queued.staleOnly });
     }
-  }, liveOnly);
+  }, liveOnly, progress, options);
 }
-function runFetchFavorites(done, liveOnly) {
+function runFetchFavorites(done, liveOnly, progress, options) {
   var favs = getFavorites(), ok = 0, hard = 0, started = 0, finished = 0;
   var unanswered = Object.create(null);     // channels this pass could not get an answer for
   var gen = ++fetchGeneration;
@@ -145,23 +167,32 @@ function runFetchFavorites(done, liveOnly) {
   // A liveOnly pass re-checks just the channels that can change the screen
   // fast (currently live, or never fetched); offline ones keep cached data
   // until the next full pass.
-  var targets = favs;
-  if (liveOnly) {
+  var targets = favs, staleOnly = options && options.staleOnly;
+  if (staleOnly) {
+    var cutoff = Date.now() - PLAYER_REFRESH_MS;
+    targets = favs.filter(function (slug) {
+      var c = state.channels[slug];
+      return !c || c.loading || c.unavailable || (c.checkedAt || state.lastFetch) < cutoff;
+    });
+    if (!targets.length) { done(); return; }
+  } else if (liveOnly) {
     targets = [];
     for (var ti = 0; ti < favs.length; ti++) {
       var tc = state.channels[favs[ti]];
-      if (!tc || tc.live) targets.push(favs[ti]);
+      if (!tc || tc.live || tc.loading || tc.unavailable) targets.push(favs[ti]);
     }
     if (!targets.length) { done(); return; }
   }
   var total = targets.length;
   var focusItem = state.sidebarOpen && state.sideItems[state.sideFocus];
+  var last = progress && loadLast(), pins = getPinned();
   function targetRank(s) {
+    if (progress) return s === last ? -2 : (isPinned(s) ? -1 : 0);
     return s === state.current ? 0 : (focusItem && focusItem.slug === s ? 1 :
       (isPinned(s) ? 2 : (state.channels[s] && state.channels[s].live ? 3 : 4)));
   }
   targets = targets.slice().sort(function (a, b) {
-    return targetRank(a) - targetRank(b);
+    return targetRank(a) - targetRank(b) || (progress && isPinned(a) ? pins.indexOf(a) - pins.indexOf(b) : 0);
   });
   function onOne(slug, err, raw) {
     var stale = gen !== fetchGeneration;
@@ -178,20 +209,25 @@ function runFetchFavorites(done, liveOnly) {
             state.channels[slug] = offlineStub(slug);
             if (old && old.name) state.channels[slug].name = old.name;
           } else if (!state.channels[slug]) state.channels[slug] = offlineStub(slug);
+          state.channels[slug].loading = false;
+          state.channels[slug].unavailable = true;
         }
       }
     } catch (e) {
       logError(e);
       if (!stale && !state.channels[slug]) state.channels[slug] = offlineStub(slug);
     }
+    if (!stale && progress) {
+      try { progress(slug, err, raw); } catch (e) { logError(e); }
+    }
     if (++finished === total) {
       if (gen !== fetchGeneration) { done(); return; }  // a newer refresh owns the shared state now
-      if (!liveOnly) state.lastFetch = Date.now();      // partial passes don't count as fresh-everything
+      if (!liveOnly && !staleOnly) state.lastFetch = Date.now();      // partial passes don't count as fresh-everything
       // Only a full pass has seen every channel, so only a full pass may declare us
       // offline. A liveOnly pass samples a handful of channels; one of them failing
       // says nothing about the rest. It can still clear the flag, because a single
       // success is proof we reached Kick.
-      if (!liveOnly) setNetDown(ok === 0 && hard > 0);
+      if (!liveOnly && !staleOnly) setNetDown(ok === 0 && hard > 0);
       else if (ok > 0) setNetDown(false);
       // Sort what the list is NOW, not what it was when this pass began: a remove
       // or pin made mid-pass must not be undone by the pass finishing.
@@ -205,7 +241,7 @@ function runFetchFavorites(done, liveOnly) {
   function pump() {
     while (started < total && (started - finished) < FETCH_CONCURRENCY) {
       (function (slug) { apiGet(slug, function (err, raw) { onOne(slug, err, raw); },
-        { priority: !state.ready || state.sidebarOpen ? 1 : 2 }); })(targets[started++]);
+        { priority: progress && slug === last ? 0 : (progress || !state.ready || state.sidebarOpen ? 1 : 2) }); })(targets[started++]);
     }
   }
   pump();
@@ -244,9 +280,6 @@ function alertAllowed(item) {
   if (isChannelBlocked(c)) return false;   // a blocked category never interrupts
   return settings.alerts === 'all' || (settings.alerts === 'pinned' && isPinned(item.slug));
 }
-// Every panel or popup that takes over the remote. This is the ONE list: the
-// "is something in the way" checks below all build on it, so a new popup only
-// has to be added here and they cannot drift apart again.
 function anyPanelOpen() {
   return !!(browse.open || vods.open || cats.open || chpop.open || settings.open || dimopt.open ||
     chatopt.open || blockedcats.open || (qualityopt && qualityopt.open) || updateopen ||

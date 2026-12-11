@@ -239,7 +239,7 @@ function closeBrowse() {
   browse.scrollTop = grid ? grid.scrollTop : 0;
   browse.closedAt = Date.now();
   document.getElementById('browse').className = 'hidden';
-  clearTimeout(browsePeekTimer);
+  cancelBrowsePeek();
   if (typeof flushChatRender === 'function') flushChatRender();
 }
 function cancelBrowseFill() {
@@ -562,25 +562,34 @@ function applyBrowseFocus(preserveScroll) {
 }
 // After dwelling on a browse card, refresh its thumbnail with the channel's
 // current frame (the directory image can be minutes old).
-var browsePeekTimer = null;
-function scheduleBrowsePeek() {
+var browsePeekTimer = null, browsePeekCancel = null;
+function cancelBrowsePeek() {
   clearTimeout(browsePeekTimer);
-  if (!browse.open || cats.open || browse.zone !== 'grid') return;
+  if (browsePeekCancel) browsePeekCancel();
+  browsePeekCancel = null;
+}
+function scheduleBrowsePeek() {
+  cancelBrowsePeek();
   var idx = browse.gridIdx, ses = browse.session;
   var s = browse.streams[idx];
   var slug = s && s.channel && s.channel.slug;
-  if (!slug) return;
+  function active() {
+    return browse.open && !cats.open && !document.hidden && !saver.on && browse.zone === 'grid' &&
+      browse.session === ses && browse.gridIdx === idx && browse.streams[idx] && catalogueKey(browse.streams[idx]) === slug;
+  }
+  if (!slug || !active()) return;
   browsePeekTimer = setTimeout(function () {
-    if (!browse.open || cats.open || browse.session !== ses || browse.gridIdx !== idx || !browse.streams[idx] || catalogueKey(browse.streams[idx]) !== slug) return;
+    if (!active()) return;
     function apply(url) {
-      if (!browse.open || cats.open || browse.session !== ses || browse.gridIdx !== idx || !browse.streams[idx] || catalogueKey(browse.streams[idx]) !== slug) return;
+      if (!active()) return;
       var card = getBrowseGrid().get(idx);
       var th = card && card.querySelector('.bthumb');
       if (th) catalogueImage(th, url, slug);
     }
     var cached = previewCache[slug];
     if (cached && Date.now() - cached.t < PREVIEW_REFRESH_MS) { apply(cached.url); return; }
-    fetchPreviewUrl(slug, function () {
+    browsePeekCancel = fetchPreviewUrl(slug, function () {
+      browsePeekCancel = null;
       var c2 = previewCache[slug];
       if (c2) apply(c2.url);
     }, true);
@@ -641,10 +650,38 @@ function browseActivate() {
 // The "+" on a browse card saves that streamer without leaving the popup.
 function browseAddFavorite(slug) {
   if (!slug || isFavorite(slug)) return;
-  addFavorite(slug);
-  if (slug === state.tempChannel) state.tempChannel = null;   // it is a real favorite now
-  state.lastFetch = 0;                                        // let the sidebar refresh next time
-  apiGet(slug, function (err, raw) { if (!err) state.channels[slug] = normalize(slug, raw); });
+  if (!addFavorite(slug)) {
+    toast('Could not save ' + slug + '. Try again.');
+    return;
+  }
+  if (slug === state.tempChannel) state.tempChannel = null;
+  // The directory has enough information to show a saved channel immediately.
+  // A single lookup supplies its playback details without reloading the list.
+  if (!state.channels[slug]) {
+    var c = offlineStub(slug);
+    for (var i = 0; i < browse.raw.length; i++) {
+      var item = browse.raw[i];
+      if (catalogueKey(item) !== slug) continue;
+      c.name = (item.channel && item.channel.user && item.channel.user.username) || slug;
+      c.title = item.session_title || ''; c.live = true; c.viewers = item.viewer_count || 0;
+      c.category = item.categories && item.categories[0] && item.categories[0].name || '';
+      c.categorySlug = item.categories && item.categories[0] && item.categories[0].slug || '';
+      break;
+    }
+    state.channels[slug] = c;
+  }
+  function refreshSaved() {
+    sortOrder(currentFavoritesWithData());
+    saveChannelCache();
+    if (state.sidebarOpen) renderSidebar();
+    if (!state.current && !state.vod) renderHome();
+  }
+  refreshSaved();
+  apiGet(slug, function (err, raw) {
+    if (err || !raw || !isFavorite(slug)) return;
+    state.channels[slug] = normalize(slug, raw);
+    refreshSaved();
+  });
   toast('Added ' + slug);
   renderBrowse();          // flip the card's + into a check
 }

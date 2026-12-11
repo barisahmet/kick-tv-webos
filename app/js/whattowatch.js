@@ -107,20 +107,16 @@ function loadWhatToWatch(ses) {
     wtw.loading = false; renderWhatToWatch();
   }
   slugs.forEach(function (slug) {
-    var cached = vodCatalogueCache['$' + slug];
-    if (cached && Date.now() - cached.loadedAt < 300000 && cached.list && !cached.error) {
-      addStreamerVods(slug, cached.list.filter(function (v) { return !v.catalogueTerminal; }));
-      done(); return;
+    var cached = cachedCatalogue(slug);
+    if (cached && cached.list.length) {
+      addStreamerVods(slug, cached.list); done(); return;
     }
-    wtw.requests.push(serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
+    wtw.requests.push(requestCatalogue(slug, 1, function (err, result, list) {
       if (ses !== wtw.session || !wtw.open) return;
-      if (!err && Array.isArray(data)) {
-        var list = [];
-        data.forEach(function (src) { if (src && playableVod(src)) list.push(vodEntryOf(src)); });
-        addStreamerVods(slug, list);
-      } else failures++;
+      if (!err) addStreamerVods(slug, list.map(vodMetadata));
+      else failures++;
       done();
-    }, { priority: 1 }));
+    }));
   });
   function addStreamerVods(slug, list) {
     var queue = list.filter(function (v) { return !v.is_live; });
@@ -192,6 +188,7 @@ function removeWtwResume() {
   cancelWtwRequests();
   var data = loadVodProgress();
   if (data.items[it.key]) { data.items[it.key].dismissed = true; writeVodProgress(data); }
+  clearLastVodMatch(it.slug, it.id);
   wtw.items = listResumableVods(Infinity); wtw.focus = Math.max(0, Math.min(wtw.focus, wtw.items.length - 1));
   document.getElementById('wtw-status').textContent = 'Removed from Continue watching. Playback progress kept.';
   renderWhatToWatch(); renderHome();
@@ -201,21 +198,22 @@ function wtwActivate() {
   var it = wtw.items[wtw.focus];
   if (!it || wtw.opening) return;
   if (it.retry) { wtwSelect('suggested'); return; }
-  if (wtw.mode === 'resume') {
+  if (wtw.mode === 'resume' || it.v.direct) {
     var ses = wtw.session, current = state.current, vod = state.vod;
     wtw.opening = true; document.getElementById('wtw-status').textContent = 'Opening video...';
-    wtw.requests.push(serviceGet('/api/v2/channels/' + encodeURIComponent(it.slug) + '/videos', function (err, data) {
+    wtw.requests.push(lookupRecording(it.slug, it.id || vodStableId(it.v), function (err, list, index) {
       if (!wtw.open || wtw.session !== ses) return;
       wtw.opening = false;
       if (wtw.items[wtw.focus] !== it || state.current !== current || state.vod !== vod) {
         document.getElementById('wtw-status').textContent = ''; return;
       }
-      var list = !err && Array.isArray(data) ? data.filter(playableVod) : [];
-      for (var i = 0; i < list.length; i++) {
-        if (vodStableId(list[i]) === String(it.id)) { start(list[i], list, i); return; }
+      if (!err) {
+        if (wtw.mode === 'resume') start(list[index], list, index);
+        else start(list[index], it.queue, it.index);
+        return;
       }
-      document.getElementById('wtw-status').textContent = err || !Array.isArray(data) ? 'Could not load video. Select it to retry.' : 'This video is no longer available. You can remove it from the list.';
-    }, { priority: 0 }));
+      document.getElementById('wtw-status').textContent = err === 'missing' ? 'This video is no longer available. You can remove it from the list.' : 'Could not load video. Select it to retry.';
+    }));
     return;
   }
   start(it.v, it.queue, it.index);
