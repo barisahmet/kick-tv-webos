@@ -103,9 +103,7 @@ function hlsConfig() {
   var cfg = {
     enableWorker: true, capLevelToPlayerSize: true,
     lowLatencyMode: !!settings.lowlatency,
-    // Nothing rewinds a live stream in this app, so 90s behind the playhead was
-    // pure retention — at a 1080p60 bitrate that is tens of megabytes on a TV that
-    // does not have them to spare.
+    // Keep short rewinds in memory. Longer jumps use the stream's recording.
     backBufferLength: 30, liveBackBufferLength: 30,
     manifestLoadingMaxRetry: 4, manifestLoadingRetryDelay: 1000,
     levelLoadingMaxRetry: 4, levelLoadingRetryDelay: 1000,
@@ -299,6 +297,19 @@ function applyLiveSeek() {
   if (!p) return;
   seekLiveTo(Math.max(0, Math.min(p.edge, base + delta)));
 }
+// On webOS, seekable can still start at zero after hls.js evicts old segments.
+// Seeking across a gap snaps back to live, so stay in the playhead's buffer.
+function tryLiveBufferSeek(video, t) {
+  var range = liveSeekRange(video), buffered = video.buffered, cur = video.currentTime;
+  if (!range || t < range.start + 1 || t > range.end - 1) return false;
+  for (var i = 0; buffered && i < buffered.length; i++) {
+    var start = buffered.start(i), end = buffered.end(i);
+    if (cur >= start && cur <= end && t >= start + 1 && t <= end - 1) {
+      try { video.currentTime = t; return true; } catch (e) { return false; }
+    }
+  }
+  return false;
+}
 // Put the picture at `target` seconds into the stream.
 function seekLiveTo(target) {
   cancelRecordingLookup();
@@ -306,11 +317,9 @@ function seekLiveTo(target) {
   if (!p || !state.current) return;
   if (p.edge - target <= LIVE_EDGE_SLACK_SEC) { goLive(); return; }
   var video = document.getElementById('video');
-  var range = liveSeekRange(video);
   var t = (video.currentTime || 0) + (target - p.cur);
-  if (range && t >= range.start + 1 && t <= range.end - 1) {
+  if (tryLiveBufferSeek(video, t)) {
     PB.userSeekUntil = Date.now() + 8000;      // a deliberate seek, not a freeze
-    try { video.currentTime = t; } catch (e) {}
     playVideo(video);
     drawLiveBar();
     return;
