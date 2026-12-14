@@ -52,6 +52,22 @@ window.runDelayedokTests = async function (assert) {
     press(KEY.OK);
     assert(!liveBarVisible(), 'at the edge another OK still closes the timeline');
 
+    video.seekable = {
+      length: 2, start: function (i) { return i ? 110 : 1; }, end: function (i) { return i ? 155 : 70; }
+    };
+    video.currentTime = 85;
+    press(KEY.OK);
+    assert(liveBar.focused && video.currentTime === 85 && badge.textContent === 'Playing · 720p',
+      'OK opens the timeline when the playhead is in a gap before the sync range');
+    press(KEY.BACK);
+    video.currentTime = 55;
+    press(KEY.OK);
+    assert(liveBar.focused && video.currentTime === 55, 'OK cannot jump across a gap into another range');
+    press(KEY.BACK);
+    video.currentTime = 115;
+    press(KEY.OK);
+    assert(video.currentTime === 140, 'OK catches up once both positions are in the same range');
+    video.seekable = ranges;
     video.currentTime = 85;
     state.hls.liveSyncPosition = null;
     press(KEY.OK);

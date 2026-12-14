@@ -172,7 +172,10 @@ function watchDelaySeconds(video) {
   if (!state.current || state.vod || PB.reloading || video.paused || video.ended || video.error ||
       video.seeking || video.readyState < 3 || !(video.currentTime > 0)) return NaN;
   var sync = liveSyncPosition(), range = liveSeekRange(video);
-  if (!range || typeof sync !== 'number' || !isFinite(sync) || sync <= 0 ||
+  // liveSeekRange falls back to the last range for manual Go live. The OK
+  // shortcut needs both positions inside the same range, even as it slides.
+  if (!range || video.currentTime < range.start || video.currentTime > range.end ||
+      typeof sync !== 'number' || !isFinite(sync) || sync <= 0 ||
       sync < range.start || sync > range.end) return NaN;
   return Math.max(0, sync - video.currentTime);
 }
@@ -344,12 +347,20 @@ function goLive() {
   if (state.vod && state.vod.liveRewind) { exitVod(); return; }   // exitVod plays vodReturn
   if (!state.current) return;
   var video = document.getElementById('video');
-  var range = liveSeekRange(video);
-  PB.rewound = false;
-  PB.userSeekUntil = Date.now() + 8000;
-  if (range) { try { video.currentTime = liveTarget(video, range); } catch (e) {} }
+  var range = liveSeekRange(video), before = video.currentTime, sought = false;
+  if (range) {
+    try {
+      video.currentTime = liveTarget(video, range);
+      sought = video.seeking || video.currentTime !== before;
+    } catch (e) {}
+  }
+  if (sought) {
+    PB.rewound = false;
+    PB.userSeekUntil = Date.now() + 8000;
+  }
   playVideo(video);
   if (liveBarVisible()) drawLiveBar();
+  return sought;
 }
 var liveRecordingSession = 0, liveRecordingPending = false;
 var recordingCancel = null;

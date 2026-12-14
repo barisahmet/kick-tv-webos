@@ -96,10 +96,17 @@ var ChatWindow = (function () {
     }, 5000);
   }
   function fitVideo() {
-    var separate = !!(settings.chatSeparate && dock && el('chat').classList.contains('on'));
+    var docked = dock && el('chat').classList.contains('on');
+    var separate = settings.chatSeparate && docked;
     var left = separate && dock === 'left' ? rect.w : 0;
     var width = separate ? 1920 - rect.w : 1920;
     var view = viewport(), player = el('player');
+    // A dock occupies the top of the screen even when it overlays the video.
+    // With the sidebar open, chat moves below the info bar with the picture.
+    var bar = el('overlay'), sidebar = state.sidebarOpen ? 470 : 0;
+    var chatWidth = docked && !state.sidebarOpen ? rect.w : 0;
+    bar.style.left = (sidebar + (dock === 'left' ? chatWidth : 0)) + 'px';
+    bar.style.width = (1920 - sidebar - chatWidth) + 'px';
     if (state.sidebarOpen && separate) {
       player.style.setProperty('--side-video-left', (view.x + left * view.scale) + 'px');
       player.style.setProperty('--side-video-width', (width * view.scale) + 'px');

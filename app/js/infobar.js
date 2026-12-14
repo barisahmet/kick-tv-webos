@@ -51,10 +51,7 @@ function updateLiveChip() {
 function showOverlay(c) {
   fillOverlay(c);
   document.getElementById('ov-live').style.display = '';   // restore the LIVE badge (VOD hides it)
-  var ov = document.getElementById('overlay');
-  ov.style.left = state.sidebarOpen ? '470px' : '0';
-  ov.style.width = state.sidebarOpen ? '1450px' : '1920px';
-  ov.className = '';
+  document.getElementById('overlay').className = '';
   updateLiveChip();
   showLiveBar(false);
   armLiveOverlayHide();

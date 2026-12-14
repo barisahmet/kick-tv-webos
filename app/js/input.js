@@ -251,8 +251,7 @@ document.addEventListener('keydown', function (e) {
   if (k === KEY.OK && state.current && !PB.rewound && !liveRecordingPending &&
       liveSeek.base === null && liveBar.dragTarget === null && !(liveBar.focused && liveBarVisible()) &&
       watchDelaySeconds(video) > LIVE_EDGE_SLACK_SEC) {
-    goLive();
-    return;
+    if (goLive()) return;   // If the TV rejects the seek, let OK open the timeline.
   }
   // OK brought up the live timeline: Left/Right seek along it, Back puts it away.
   if (state.current && liveBar.focused && liveBarVisible()) {

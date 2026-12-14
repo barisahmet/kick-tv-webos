@@ -63,6 +63,22 @@ window.runOkpriorityTests = function (assert) {
     video.currentTime = 100;
     press(KEY.OK);
     assert(video.currentTime === 160, 'catch-up also works after the player automatically returns to the edge');
+
+    PB.userSeekUntil = 0;
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true, get: function () { return 100; }, set: function () { throw new Error('seek rejected'); }
+    });
+    press(KEY.OK);
+    assert(liveBar.focused && liveBarVisible() && !PB.userSeekUntil,
+      'a rejected catch-up opens the timeline without suppressing playback recovery');
+    press(KEY.LEFT);
+    assert(liveSeek.delta === -30, 'the remote can still use the timeline after a rejected catch-up');
+    press(KEY.BACK);
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true, get: function () { return 100; }, set: function () {}
+    });
+    press(KEY.OK);
+    assert(liveBar.focused && liveBarVisible(), 'a silently ignored catch-up also leaves OK available');
   } finally {
     hideLiveBar();
     play = oldPlay;
