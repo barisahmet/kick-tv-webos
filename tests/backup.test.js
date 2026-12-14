@@ -183,6 +183,19 @@ test('an older pending restore with an invalid payload cannot block boot or rota
   }
 });
 
+test('quality restores accept saved Auto caps and reject malformed limits', () => {
+  const a = recoveryFixture();
+  for (const value of ['auto', '720', 'auto:720']) {
+    const storage = { ...incoming, 'kicktv.quality': value };
+    a.h.BackupRestore.queue(a.h.BackupRestore.read({ app: 'com.barisahmet.kicktv', v: 1, storage }));
+    assert.equal(a.h.BackupRestore.recover().status, 'restored');
+    assert.equal(a.store.get('kicktv.quality'), value);
+  }
+  for (const bad of ['auto:', 'auto:0', 'auto:-1', 'auto:720p', 'auto:999999']) {
+    assert.throws(() => a.h.BackupRestore.queue({ ...incoming, 'kicktv.quality': bad }));
+  }
+});
+
 test('bitrate-only quality and watchtime survive file, restore and recovery round trips', () => {
   const storage = { ...incoming, 'kicktv.quality': '0', 'kicktv.watchtime': '{"imported":{"s":30,"t":1000000}}' };
   const a = recoveryFixture();

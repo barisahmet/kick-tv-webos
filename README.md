@@ -187,7 +187,11 @@ Kick TV then shows up with your other apps.
   (or the Categories button) lets you browse by category.
 - The gear at the bottom right, or the red button, opens Settings: chat, low
   latency, auto-advance, dimming, alerts, and interface options. Quality has its
-  own player button. **Big UI** offers larger labels without scaling the video.
+  own player button. **Auto** adapts without a user limit by default. Pick
+  **Auto up to 720p** (or another available height) to keep adaptive playback
+  under a saved limit across channels and past videos. If every resolution
+  exceeds the limit, the player uses the lowest available one.
+  **Big UI** offers larger labels without scaling the video.
   On/off and two-choice settings use switches. Select the Live chat, Dim, or
   Blocked categories label to open its options.
   Other choices use pill selectors; alert duration and the burn-in timeout use

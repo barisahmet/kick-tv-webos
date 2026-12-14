@@ -1,15 +1,15 @@
 'use strict';
 /* Quality preference (used by the Settings menu below) */
-var quality = { sel: 'auto' };
+var quality = { sel: 'auto', cap: 0 };
 function loadQualityPref() {
   var v = null;
   try { v = localStorage.getItem('kicktv.quality'); } catch (e) {}
-  if (v === null || v === 'auto') { quality.sel = 'auto'; return; }
-  var n = parseInt(v, 10);
-  quality.sel = isNaN(n) ? 'auto' : n;
+  quality.cap = /^auto:[1-9][0-9]{0,4}$/.test(v) ? Number(v.slice(5)) : 0;
+  quality.sel = /^(0|[1-9][0-9]*)$/.test(v) ? Number(v) : 'auto';
 }
 function saveQualityPref() {
-  try { localStorage.setItem('kicktv.quality', quality.sel === 'auto' ? 'auto' : String(quality.sel)); } catch (e) {}
+  var value = quality.cap ? 'auto:' + quality.cap : String(quality.sel);
+  try { localStorage.setItem('kicktv.quality', value); } catch (e) {}
 }
 // The saved preference is a target height (or 'auto'). Turn it into a level index
 // for whatever stream is playing now: the matching height, or the closest one at
@@ -30,9 +30,79 @@ function levelIndexForPref() {
   }
   return best !== -1 ? best : maxIdx;
 }
-function applyQualityPref() {
-  if (state.hls) {
-    try { state.hls.currentLevel = levelIndexForPref(); } catch (e) {}
+// hls.js caps by index. On mixed-codec streams even a lower index may
+// exceed the height limit, so only allow a contiguous run from index zero.
+function qualityCapPlan(levels, height) {
+  var ceiling = -1, best = -1, lowest = -1;
+  for (var i = 0; i < levels.length; i++) {
+    var h = levels[i].height;
+    if (!(h > 0)) continue;
+    if (lowest < 0 || h < levels[lowest].height) lowest = i;
+    if (h > height) continue;
+    if (i === ceiling + 1) ceiling = i;
+    if (best < 0 || h > levels[best].height) best = i;
+  }
+  return { ceiling: ceiling, fallback: best >= 0 ? best : lowest };
+}
+function currentQualityCap() {
+  var hls = state.hls;
+  if (!quality.cap || !hls || !('autoLevelCapping' in hls)) return null;
+  return qualityCapPlan(hls.levels || [], quality.cap);
+}
+// The player-size controller writes the same HLS setting on resize. Keep
+// its more restrictive limit and restore its latest choice on leaving capped Auto.
+var playerSizeLimit = -1, settingQualityLimit = false;
+function setQualityLimit(hls, plan) {
+  var limit = playerSizeLimit;
+  if (limit >= hls.levels.length) limit = -1;
+  if (plan && plan.ceiling >= 0 && (limit < 0 || plan.ceiling < limit)) limit = plan.ceiling;
+  if (limit !== hls.autoLevelCapping) {
+    settingQualityLimit = true;
+    try { hls.autoLevelCapping = limit; } finally { settingQualityLimit = false; }
+  }
+  // A forced next fragment can survive a change to autoLevelCapping.
+  if (plan && plan.ceiling >= 0 && hls.nextAutoLevel > limit) hls.nextAutoLevel = limit;
+}
+function bindQualityLevels(hls) {
+  // hls.js can emit a size limit while it is still parsing the manifest.
+  var ready = false;
+  hls.on(Hls.Events.MANIFEST_PARSED, function () {
+    if (state.hls !== hls) return;
+    ready = true;
+    playerSizeLimit = hls.autoLevelCapping;
+    applyQualityPref();
+    if (qualityopt.open) refreshQualityOpt();
+  });
+  if (Hls.Events.MAX_AUTO_LEVEL_UPDATED) hls.on(Hls.Events.MAX_AUTO_LEVEL_UPDATED, function () {
+    if (!ready || state.hls !== hls || settingQualityLimit) return;
+    playerSizeLimit = hls.autoLevelCapping;
+    if (quality.cap) setQualityLimit(hls, currentQualityCap());
+  });
+  if (Hls.Events.LEVELS_UPDATED) hls.on(Hls.Events.LEVELS_UPDATED, function () {
+    if (!ready || state.hls !== hls) return;
+    if (quality.cap) applyQualityPref(true);
+    if (qualityopt.open) refreshQualityOpt();
+  });
+  if (Hls.Events.LEVEL_SWITCHED) hls.on(Hls.Events.LEVEL_SWITCHED, function () {
+    if (state.hls === hls) { updateQualityButton(); checkQualityDrop(); }
+  });
+}
+function applyQualityPref(levelsChanged) {
+  var hls = state.hls, plan = currentQualityCap();
+  if (hls) {
+    var level = plan && plan.ceiling < 0 ? plan.fallback : levelIndexForPref();
+    if ('autoLevelCapping' in hls && hls.levels) setQualityLimit(hls, plan);
+    // currentLevel flushes the buffer. After a ladder change only request
+    // a smooth switch if the current choice no longer fits.
+    if (!levelsChanged) hls.currentLevel = level;
+    else if (level >= 0) {
+      if (hls.manualLevel !== level) hls.nextLevel = level;
+    } else {
+      var above = plan && plan.ceiling >= 0 &&
+        (hls.loadLevel > plan.ceiling || hls.currentLevel > plan.ceiling);
+      if (above) hls.nextAutoLevel = hls.autoLevelCapping;
+      if (above || hls.manualLevel >= 0) hls.nextLevel = -1;
+    }
   }
   updateQualityButton();
 }
@@ -45,7 +115,7 @@ function qualityLevelLabel(level) {
   if (fps >= 50) label += String(fps);
   return label;
 }
-// Build the quality rows: Auto on top, then the stream's levels high to low.
+// Keep the saved cap visible even when the next channel lacks that exact height.
 function qualityRows() {
   var rows = [{ label: 'Auto', auto: true, h: -1, idx: -1 }];
   if (state.hls && state.hls.levels && state.hls.levels.length) {
@@ -61,25 +131,36 @@ function qualityRows() {
       if (Object.prototype.hasOwnProperty.call(byHeight, key)) lv.push(byHeight[key]);
     }
     lv.sort(function (a, b) { return b.h - a.h || b.bitrate - a.bitrate; });
+    if ('autoLevelCapping' in state.hls) {
+      var caps = lv.map(function (row) { return row.h; });
+      if (quality.cap && caps.indexOf(quality.cap) < 0) {
+        caps.push(quality.cap);
+        caps.sort(function (a, b) { return b - a; });
+      }
+      caps.forEach(function (height) {
+        if (height && qualityCapPlan(state.hls.levels, height).ceiling >= 0) {
+          rows.push({ label: 'Auto up to ' + height + 'p', auto: true, cap: height });
+        }
+      });
+    }
     rows = rows.concat(lv);
+  }
+  var plan = currentQualityCap();
+  if (quality.cap && (!plan || plan.ceiling < 0)) {
+    rows.splice(1, 0, { label: quality.cap + 'p cap · now ' + qualityCurrentLabel(), auto: true, cap: quality.cap });
   }
   return rows;
 }
 function qualityIsSel(row) {
-  if (row.auto) return quality.sel === 'auto';
+  if (row.auto) return quality.sel === 'auto' && (row.cap || 0) === quality.cap;
   return quality.sel !== 'auto' && row.idx === levelIndexForPref();
 }
 function pickQuality(row) {
-  if (row.auto) {
-    quality.sel = 'auto';
-    if (state.hls) { try { state.hls.currentLevel = -1; } catch (e) {} }   // -1 hands control back to auto
-  } else {
-    quality.sel = row.h;
-    if (state.hls && row.idx >= 0) { try { state.hls.currentLevel = row.idx; } catch (e) {} }
-  }
+  quality.sel = row.auto ? 'auto' : row.h;
+  quality.cap = row.cap || 0;
   saveQualityPref();
+  applyQualityPref();
   qualityAlertReset();          // the switch it just asked for takes a moment to land
-  updateQualityButton();
 }
 
 /* Player options that ride on top of hls.js */

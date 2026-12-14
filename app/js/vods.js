@@ -1058,16 +1058,7 @@ function attachVod(source) {
       }
       else reloadVod();
     });
-    hls.on(Hls.Events.MANIFEST_PARSED, function () {
-      if (state.hls !== hls) return;
-      applyQualityPref();
-      if (qualityopt && qualityopt.open) refreshQualityOpt();
-    });
-    if (Hls.Events.LEVEL_SWITCHED) {
-      hls.on(Hls.Events.LEVEL_SWITCHED, function () {
-        if (state.hls === hls) { updateQualityButton(); checkQualityDrop(); }
-      });
-    }
+    bindQualityLevels(hls);
     if (Hls.Events.FRAG_LOADED) {
       hls.on(Hls.Events.FRAG_LOADED, function (ev, d) { diagCountFrag(d); });
     }

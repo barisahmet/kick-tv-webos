@@ -354,16 +354,7 @@ function attachStream(slug, url) {
       else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) onMediaError(slug, hls, data.details);
       else recoverPlayback(slug);                              // nothing we can patch, reload it all
     });
-    hls.on(Hls.Events.MANIFEST_PARSED, function () {
-      if (state.hls !== hls) return;                           // a newer stream took over
-      applyQualityPref();                                      // honour the saved quality choice
-      if (qualityopt && qualityopt.open) refreshQualityOpt();
-    });
-    if (Hls.Events.LEVEL_SWITCHED) {
-      hls.on(Hls.Events.LEVEL_SWITCHED, function () {
-        if (state.hls === hls) { updateQualityButton(); checkQualityDrop(); }
-      });
-    }
+    bindQualityLevels(hls);
     if (Hls.Events.FRAG_LOADED) {
       hls.on(Hls.Events.FRAG_LOADED, function (ev, d) { diagCountFrag(d); });
     }
