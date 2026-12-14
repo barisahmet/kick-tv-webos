@@ -246,6 +246,13 @@ document.addEventListener('keydown', function (e) {
     if (k === KEY.OK) { focusVodButtons(); toggleVodPlay(); return; }
     return;
   }
+  // Catch up only from ordinary viewing. A deliberate rewind keeps OK available
+  // to reopen the timeline, confirm another jump, or close the controls.
+  if (k === KEY.OK && state.current && !PB.rewound && !liveRecordingPending &&
+      liveSeek.base === null && liveBar.dragTarget === null && !(liveBar.focused && liveBarVisible()) &&
+      watchDelaySeconds(video) > LIVE_EDGE_SLACK_SEC) {
+    if (goLive()) return;   // If the TV rejects the seek, let OK open the timeline.
+  }
   // OK brought up the live timeline: Left/Right seek along it, Back puts it away.
   if (state.current && liveBar.focused && liveBarVisible()) {
     if (k === KEY.LEFT || k === KEY.RIGHT) { liveSeekKey(k, e.repeat); return; }
@@ -1043,6 +1050,9 @@ function browseCardFromEvent(e) {
 /* Watching the video element for trouble */
 (function wireVideo() {
   var video = document.getElementById('video');
+  ['playing', 'pause', 'waiting', 'seeking', 'seeked', 'resize', 'emptied', 'error', 'ended', 'timeupdate'].forEach(function (event) {
+    video.addEventListener(event, updateLiveChip);
+  });
   video.addEventListener('error', function () {
     if (state.vod) { reloadVod(); return; }
     if (PB.active && state.current) recoverPlayback(state.current);
@@ -1086,6 +1096,7 @@ function browseCardFromEvent(e) {
   video.addEventListener('durationchange', function () { if (state.vod) applyVodResume(); });
   video.addEventListener('canplay', function () { if (state.vod) applyVodResume(); hideSpinner(); });
   video.addEventListener('timeupdate', function () {
+    if (PB.rewound && watchDelaySeconds(video) <= LIVE_EDGE_SLACK_SEC) PB.rewound = false;
     if (state.vod) { trackVodRecovery(); saveVodProgress(false); }
     else { tickLiveWatch(); saveLiveMark(false); }
   });

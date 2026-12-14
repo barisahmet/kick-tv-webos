@@ -115,13 +115,15 @@ html.hidecursor, html.hidecursor * { cursor: none !important; }
   background: #3a3d40 center/cover no-repeat;
   color: #fff; font-size: 40px; font-weight: 700; text-align: center; line-height: 84px;
 }
-#ov-name { font-weight: 800; color: #fff; margin-right: 24px; }
+#ov-name { font-weight: 800; color: #fff; margin-right: 24px; overflow-wrap: anywhere; }
 #ov-live {
+  display: inline-block; white-space: nowrap;
   background: #e91916; color: #fff; font-size: 24px; font-weight: 700;
   padding: 4px 14px; border-radius: 6px; margin-right: 18px; vertical-align: 4px;
 }
 #ov-viewers { color: #53fc18; margin-right: 24px; }
-#ov-title { display: block; font-size: 26px; color: #bcbcbe; margin-top: 8px; }
+#player:not([data-vod]) #ov-viewers { display: inline-block; }
+#ov-title { display: block; font-size: 26px; color: #bcbcbe; margin-top: 8px; overflow-wrap: anywhere; }
 .ovcat[data-catslug] { cursor: pointer; }
 .ovcat[data-catslug]:hover { color: #53fc18; text-decoration: underline; }
 /* Pointer-only: resting on the category chip offers to block (or unblock) it. */

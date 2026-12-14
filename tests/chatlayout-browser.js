@@ -37,14 +37,44 @@ window.runChatlayoutTests = async function (assert) {
   assert(chatEl().getAttribute('data-dock') === '' && near(box().left, 0) && near(box().bottom, 1080), 'floating chat can reach the bottom-left corner without docking');
   await drag(1919, 700);
   assert(chatEl().getAttribute('data-dock') === 'right' && near(box().height, 1080), 'pointer at right edge docks chat at full height');
+  showOverlay(state.channels.alpha);
+  var chip = document.getElementById('ov-live');
+  assert(chip.offsetWidth > 0 && chip.getBoundingClientRect().right <= box().left,
+    'the live status sits inside the picture beside right-docked chat');
+  var overlay = document.getElementById('overlay'), channel = state.channels.alpha;
+  var oldName = channel.name, media = document.getElementById('video'), oldHls = state.hls;
+  var props = {
+    readyState: 4, paused: false, currentTime: 100,
+    seekable: { length: 1, start: function () { return 0; }, end: function () { return 180; } }
+  };
+  Object.keys(props).forEach(function (k) {
+    Object.defineProperty(media, k, { configurable: true, value: props[k] });
+  });
+  state.hls = { liveSyncPosition: 160, currentLevel: 0, levels: [{ height: 1080 }] };
+  channel.name = 'WORLDWIDEGAMINGNETWORK';
+  showOverlay(channel);
+  pointer(document.getElementById('chat-divider'), 'pointerdown', box().left + 3, 130, 1);
+  pointer(document, 'pointermove', 910, 130, 1); await fixtureWait();
+  pointer(document, 'pointerup', 910, 130, 0);
+  assert(near(box().width, 1000) && chip.textContent === '60s behind · 1080p' &&
+    chip.getBoundingClientRect().right <= box().left && chip.getClientRects().length === 1,
+    'resizing right-docked chat leaves the full delay and resolution visible beside a long channel name');
+  channel.name = oldName;
+  state.hls = oldHls;
+  Object.keys(props).forEach(function (k) { delete media[k]; });
   ChatWindow.reset();
+  assert(near(overlay.getBoundingClientRect().width, 1920), 'undocking chat restores the full info bar');
   original = box();
   pointer(chatEl(), 'pointerdown', original.left + 60, original.top + 30, 1);
   pointer(document, 'pointermove', 1, original.top + 30, 1); await fixtureWait();
   pointer(document, 'pointerup', 1, original.top + 30, 0);
   assert(chatEl().getAttribute('data-dock') === 'left', 'chat can dock on the left');
+  showOverlay(channel);
+  assert(chip.getBoundingClientRect().left >= box().right, 'left-docked chat leaves the live status visible');
   settings.chatSeparate = true; applyChatStyle();
   openSidebar(); await fixtureWait();
+  assert(near(overlay.getBoundingClientRect().left, 470) && near(overlay.getBoundingClientRect().right, 1920),
+    'the info bar uses the space above the reduced picture with the sidebar open');
   small = box(); video = document.getElementById('video').getBoundingClientRect();
   assert(small.left >= 490 && small.bottom <= 831, 'docked chat fits beside sidebar inside the picture area');
   assert(near(small.right, video.left), 'separate docked chat does not cover the reduced video');
@@ -58,6 +88,7 @@ window.runChatlayoutTests = async function (assert) {
   closeSidebar();
   assert(near(box().height, 1080), 'docked chat restores full height after sidebar closes');
   settings.chat = false; syncChat();
+  assert(near(overlay.getBoundingClientRect().width, 1920), 'hidden chat reserves no info bar space');
   openSidebar(); state.vod = { slug: 'alpha' }; document.getElementById('player').setAttribute('data-vod', ''); updateGear();
   video = document.getElementById('video').getBoundingClientRect();
   assert(near(video.top, 40) && near(video.height, 690), 'VOD retains its sidebar picture layout');

@@ -132,11 +132,11 @@ function liveSeekRange(video) {
   var last = ranges.length - 1;
   return { start: ranges.start(last), end: ranges.end(last) };
 }
+function liveSyncPosition() {
+  try { return state.hls ? state.hls.liveSyncPosition : NaN; } catch (e) { return NaN; }
+}
 function liveTarget(video, range) {
-  var target = NaN;
-  if (state.hls) {
-    try { target = state.hls.liveSyncPosition; } catch (e) {}
-  }
+  var target = liveSyncPosition();
   if (typeof target !== 'number' || !isFinite(target) ||
       target < range.start || target > range.end) target = range.end - 1;
   return Math.max(range.start, Math.min(range.end - 0.1, target));
@@ -162,10 +162,22 @@ function liveStreamStartMs() {
 // deliberately plays a few segments back from the newest (on Kick that is ~20s),
 // so "live" is its sync position, not the raw edge of the playlist.
 function liveBehindSec(latency) {
-  var video = document.getElementById('video'), sync = NaN;
-  try { if (state.hls) sync = state.hls.liveSyncPosition; } catch (e) {}
+  var video = document.getElementById('video'), sync = liveSyncPosition();
   if (typeof sync === 'number' && isFinite(sync) && sync > 0) return Math.max(0, sync - (video.currentTime || 0));
   return latency;
+}
+// Only offer one-press catch-up when the normal HLS target can be reached in
+// the playhead's range. The raw playlist end includes the stream's hold-back.
+function watchDelaySeconds(video) {
+  if (!state.current || state.vod || PB.reloading || video.paused || video.ended || video.error ||
+      video.seeking || video.readyState < 3 || !(video.currentTime > 0)) return NaN;
+  var sync = liveSyncPosition(), range = liveSeekRange(video);
+  // liveSeekRange falls back to the last range for manual Go live. The OK
+  // shortcut needs both positions inside the same range, even as it slides.
+  if (!range || video.currentTime < range.start || video.currentTime > range.end ||
+      typeof sync !== 'number' || !isFinite(sync) || sync <= 0 ||
+      sync < range.start || sync > range.end) return NaN;
+  return Math.max(0, sync - video.currentTime);
 }
 // Positions in seconds from the stream's start: `edge` is where live playback
 // sits (the right end of the timeline) and `cur` is the frame on screen.
@@ -319,6 +331,7 @@ function seekLiveTo(target) {
   var video = document.getElementById('video');
   var t = (video.currentTime || 0) + (target - p.cur);
   if (tryLiveBufferSeek(video, t)) {
+    PB.rewound = true;
     PB.userSeekUntil = Date.now() + 8000;      // a deliberate seek, not a freeze
     playVideo(video);
     drawLiveBar();
@@ -334,11 +347,20 @@ function goLive() {
   if (state.vod && state.vod.liveRewind) { exitVod(); return; }   // exitVod plays vodReturn
   if (!state.current) return;
   var video = document.getElementById('video');
-  var range = liveSeekRange(video);
-  PB.userSeekUntil = Date.now() + 8000;
-  if (range) { try { video.currentTime = liveTarget(video, range); } catch (e) {} }
+  var range = liveSeekRange(video), before = video.currentTime, sought = false;
+  if (range) {
+    try {
+      video.currentTime = liveTarget(video, range);
+      sought = video.seeking || video.currentTime !== before;
+    } catch (e) {}
+  }
+  if (sought) {
+    PB.rewound = false;
+    PB.userSeekUntil = Date.now() + 8000;
+  }
   playVideo(video);
   if (liveBarVisible()) drawLiveBar();
+  return sought;
 }
 var liveRecordingSession = 0, liveRecordingPending = false;
 var recordingCancel = null;

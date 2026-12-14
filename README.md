@@ -144,6 +144,10 @@ Kick TV then shows up with your other apps.
 - Move the pointer or press left or right to open the channel list. It hides
   again after a few seconds. Samsung remotes have no pointer; use the arrow keys
   and OK.
+- The live info bar shows the playing resolution and how far behind live you are
+  when the player can measure it. If playback drifts more than 12 seconds behind,
+  press OK to catch up. Visible alerts and timeline controls keep their usual
+  OK actions. After a deliberate rewind, OK reopens the timeline.
 - The colour buttons below are the remote's red, green, yellow and blue keys. A
   Samsung Smart Remote without them can usually show them on screen with its 123
   button.
