@@ -174,7 +174,7 @@ function receiveBackupInbox(inbox) {
     }
     if (n) {
       q = 'Restore the backup' + (d.at ? ' from ' + String(d.at).slice(0, 10) : '') + ' with ' + n + ' channel' + (n === 1 ? '' : 's') + '?';
-      choices = [{ label: 'Replace everything', act: 'replace' }, { label: 'Add its channels', act: 'merge' }, { label: 'Ignore', act: 'ignore' }];
+      choices = [{ label: 'Ignore', act: 'ignore' }, { label: 'Add its channels', act: 'merge' }, { label: 'Replace everything', act: 'replace' }];
     } else {
       q = 'Channels on TV: ' + getFavorites().length + '. In backup: 0. Replacing will clear all your channels.';
       choices = [{ label: 'Keep current', act: 'ignore' }, { label: 'Restore empty profile', act: 'replace' }];
