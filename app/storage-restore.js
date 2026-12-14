@@ -66,7 +66,7 @@ var BackupRestore = (function () {
         Object.keys(v.profiles).forEach(function (s) { check(slug(s)); settings(v.profiles[s]); });
         if (v.order !== undefined) list(v.order, slug);
         break;
-      case 'kicktv.quality': check(/^(auto|0|[1-9][0-9]*)$/.test(raw)); break;
+      case 'kicktv.quality': check(/^(auto(:[1-9][0-9]{0,4})?|0|[1-9][0-9]*)$/.test(raw)); break;
       case 'kicktv.watchtime':
         v = JSON.parse(raw);
         check(record(v));

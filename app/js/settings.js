@@ -608,6 +608,9 @@ function applyToggle(key) {
 /* Compact quality picker, opened from the dedicated bottom-right player tool. */
 var qualityopt = { open: false, focus: 0, items: [] };
 function qualityCurrentLabel() {
+  var plan = currentQualityCap();
+  if (plan && plan.ceiling >= 0) return '≤' + quality.cap + 'p';
+  if (plan && plan.fallback >= 0) return qualityLevelLabel(state.hls.levels[plan.fallback]);
   if (quality.sel === 'auto') return 'Auto';
   var rows = qualityRows();
   var effective = levelIndexForPref();
@@ -616,10 +619,11 @@ function qualityCurrentLabel() {
   }
   return quality.sel + 'p';
 }
-function maxQualityLevelIndex() {
+function maxQualityLevelIndex(ceiling) {
   if (!state.hls || !state.hls.levels || !state.hls.levels.length) return -1;
   var levels = state.hls.levels, best = 0, bestH = -1, bestRate = -1;
-  for (var i = 0; i < levels.length; i++) {
+  var count = ceiling >= 0 ? ceiling + 1 : levels.length;
+  for (var i = 0; i < count; i++) {
     var h = levels[i].height || 0, rate = levels[i].bitrate || 0;
     if (h > bestH || (h === bestH && rate > bestRate)) {
       best = i; bestH = h; bestRate = rate;
@@ -699,7 +703,9 @@ function qualityDropLevel() {
   var levels = state.hls && state.hls.levels;
   if (!levels || !levels.length) return -1;
   var cur = playingQualityLevelIndex();
-  var target = quality.sel === 'auto' ? maxQualityLevelIndex() : levelIndexForPref();
+  var plan = currentQualityCap();
+  var target = quality.sel === 'auto' ? maxQualityLevelIndex(plan ? plan.ceiling : -1) : levelIndexForPref();
+  if (plan && plan.ceiling < 0 && plan.fallback >= 0) target = plan.fallback;
   if (cur < 0 || target < 0 || cur === target) return -1;
   var a = levels[cur], b = levels[target], ah = a.height || 0, bh = b.height || 0;
   return ah < bh || (ah === bh && (a.bitrate || 0) < (b.bitrate || 0)) ? cur : -1;
@@ -835,7 +841,7 @@ function renderQualityOpt() {
     el.appendChild(label); el.appendChild(check);
     list.appendChild(el);
   });
-  list._focusRow = list.children[qualityopt.focus] || null;
+  focusPanelRow(list, qualityopt.focus);
   renderQualityAlertSwitch();
   describeQualityOpt();
 }
