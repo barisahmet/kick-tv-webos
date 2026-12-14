@@ -39,27 +39,30 @@ function confirmAdd() {
   var q = document.getElementById('addinput').value.trim();
   if (q) addChannelBySlug(q); else closeAdd();
 }
-// Search as you type (debounced), showing channel suggestions live.
-var addSearchTimer = null;
-function scheduleLiveSearch() { clearTimeout(addSearchTimer); addSearchTimer = setTimeout(liveSearch, 300); }
-function liveSearch() {
+// Debounce the request, but stop accepting OK or clicks on old results immediately.
+var addSearchTimer = null, addSearchRevision = 0;
+function scheduleLiveSearch() {
+  clearTimeout(addSearchTimer);
+  clearTimeout(addSuggestTimer);
+  var session = add.session, revision = ++addSearchRevision;
   var q = document.getElementById('addinput').value.trim();
-  if (q.length < 2) {
-    // an emptied box brings the suggestions back rather than a blank list
-    if (!q && showAddSuggestions(false)) return;
-    add.suggesting = false; add.results = []; add.focus = -1; document.getElementById('addresults').innerHTML = ''; return;
+  add.suggesting = false; add.results = []; add.focus = -1; add.zone = 'input';
+  document.getElementById('addresults').innerHTML = '';
+  if (!q) { showAddSuggestions(false); return; }
+  if (q.length < 2) return;
+  // The same query can be typed again while its previous request is in flight.
+  function current() {
+    return state.mode === 'add' && add.session === session && addSearchRevision === revision;
   }
-  serviceGet('/api/search?searched_word=' + encodeURIComponent(q), function (err, data) {
-    if (state.mode !== 'add') return;
-    if (document.getElementById('addinput').value.trim() !== q) return;   // a newer keystroke superseded this
-    var chans = (!err && data && data.channels) ? data.channels : [];
-    add.suggesting = false;
-    add.results = chans.slice(0, 30);
-    if (add.zone === 'input') add.focus = -1;
-    else if (!add.results.length) { backToInput(); return; }        // list emptied under us
-    else if (add.focus >= add.results.length) add.focus = add.results.length - 1;
-    renderAddResults();
-  });
+  addSearchTimer = setTimeout(function () {
+    if (!current()) return;
+    serviceGet('/api/search?searched_word=' + encodeURIComponent(q), function (err, data) {
+      if (!current()) return;
+      var chans = (!err && data && data.channels) ? data.channels : [];
+      add.results = chans.slice(0, 30);
+      renderAddResults();
+    });
+  }, 300);
 }
 function enterAddList() {
   if (!add.results.length) return;

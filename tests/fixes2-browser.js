@@ -80,6 +80,7 @@ window.runFixes2Tests = async function (assert) {
     if (calls[1]) calls[1].cb(null, { data: [] });
     closeAdd(); closeSidebar();
     serviceGet = real.serviceGet;
+    await checkAddSearch(assert);
 
     // Adding a channel: the list's idle timer starts again, and nothing else is refetched.
     var resets = 0, refreshes = 0;
@@ -114,3 +115,58 @@ window.runFixes2Tests = async function (assert) {
     clearAlerts(); closeSidebar();
   }
 };
+
+async function checkAddSearch(assert) {
+  var input = document.getElementById('addinput'), box = document.getElementById('addresults');
+  var originalService = serviceGet, originalAdd = addChannelBySlug;
+  var pending = [], submitted = [];
+  function type(text) {
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  function press(key) {
+    document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: key, bubbles: true, cancelable: true }));
+  }
+  async function nextReply() {
+    await fixtureUntil(function () { return pending.length > 0; });
+    return pending.shift();
+  }
+  try {
+    serviceGet = function (path, cb) {
+      if (path.indexOf('/api/search?') === 0) pending.push(function (slug) { cb(null, { channels: [{ slug: slug }] }); });
+    };
+    addChannelBySlug = function (slug) { submitted.push(slug); };
+    openAdd();
+    type('one');
+    (await nextReply())('first-match');
+    var oldRow = box.querySelector('.aresult');
+    oldRow.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    assert(add.zone === 'list' && add.focus === 0, 'the pointer can highlight a search result');
+    type('two');
+    assert(!box.children.length && !add.results.length && add.focus === -1 && add.zone === 'input',
+      'editing clears the previous rows and selection before the debounce fires');
+    oldRow.click(); press(KEY.DOWN); press(KEY.OK);
+    assert(submitted.join() === 'two', 'a stale click and quick Down/OK can only submit the current input');
+    var stale = await nextReply();
+    type('other'); type('two');
+    (await nextReply())('new-match');
+    stale('stale-match');
+    press(KEY.DOWN); press(KEY.OK);
+    assert(submitted.join() === 'two,new-match', 'typing the same text again cannot revive an older reply');
+
+    type('again');
+    var previousDialog = await nextReply();
+    closeAdd(); openAdd(); type('again');
+    previousDialog('old-dialog');
+    assert(!add.results.length && !box.children.length, 'a reply from a closed dialog cannot repopulate a new one');
+    type('');
+    assert(add.suggesting && add.results.some(function (r) { return r.slug === 'zeta'; }),
+      'clearing the query brings live suggestions back');
+    type('x');
+    assert(!box.children.length && !add.results.length, 'even a single character clears the suggestions');
+  } finally {
+    serviceGet = originalService; addChannelBySlug = originalAdd;
+    if (state.mode === 'add') closeAdd();
+    closeSidebar();
+  }
+}
