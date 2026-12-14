@@ -26,6 +26,28 @@ function fillOverlay(c) {
     if (c.title) titleEl.appendChild(document.createTextNode(' · ' + c.title));
   } else titleEl.textContent = c.title || '';
 }
+function liveStatusLabel(video) {
+  if (video.error) return 'Playback error';
+  if (video.ended) return 'Ended';
+  if (PB.reloading || video.seeking || video.readyState < 2) return 'Buffering';
+  if (video.paused) return 'Paused';
+  if (video.readyState < 3) return 'Buffering';
+  var delay = watchDelaySeconds(video);
+  if (!isFinite(delay)) return 'Playing';
+  return delay > LIVE_EDGE_SLACK_SEC ? Math.round(delay) + 's behind' : 'LIVE';
+}
+function updateLiveChip() {
+  if (!state.current || state.vod || document.hidden || document.getElementById('overlay').className === 'hidden') return;
+  var video = document.getElementById('video'), hls = state.hls, height = 0;
+  if (video.readyState >= 2 && !video.error) {
+    // Tizen can keep reporting the initial videoHeight after HLS changes level.
+    if (hls) {
+      var level = hls.levels && hls.levels[hls.currentLevel];
+      if (level) height = level.height;
+    } else height = video.videoHeight;
+  }
+  changedText(document.getElementById('ov-live'), liveStatusLabel(video) + (height > 0 ? ' · ' + height + 'p' : ''));
+}
 function showOverlay(c) {
   fillOverlay(c);
   document.getElementById('ov-live').style.display = '';   // restore the LIVE badge (VOD hides it)
@@ -33,6 +55,7 @@ function showOverlay(c) {
   ov.style.left = state.sidebarOpen ? '470px' : '0';
   ov.style.width = state.sidebarOpen ? '1450px' : '1920px';
   ov.className = '';
+  updateLiveChip();
   showLiveBar(false);
   armLiveOverlayHide();
 }

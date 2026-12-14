@@ -37,6 +37,10 @@ window.runChatlayoutTests = async function (assert) {
   assert(chatEl().getAttribute('data-dock') === '' && near(box().left, 0) && near(box().bottom, 1080), 'floating chat can reach the bottom-left corner without docking');
   await drag(1919, 700);
   assert(chatEl().getAttribute('data-dock') === 'right' && near(box().height, 1080), 'pointer at right edge docks chat at full height');
+  showOverlay(state.channels.alpha);
+  var chip = document.getElementById('ov-live');
+  assert(chip.offsetWidth > 0 && chip.getBoundingClientRect().right <= box().left,
+    'the live status sits inside the picture beside right-docked chat');
   ChatWindow.reset();
   original = box();
   pointer(chatEl(), 'pointerdown', original.left + 60, original.top + 30, 1);

@@ -273,7 +273,6 @@ function startDirectory() {
   applyDim();
   applyChatStyle();                           // apply chat appearance and layout
   syncDiagnostics();
-  startWatchStatus();
   loadAppVersion();                           // populate the version chip in Settings promptly
   setTimeout(checkForUpdate, 3000);           // check GitHub for a newer release, once the app has settled
   state.lastInput = Date.now();

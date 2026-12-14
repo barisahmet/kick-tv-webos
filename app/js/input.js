@@ -176,10 +176,6 @@ document.addEventListener('keydown', function (e) {
     if (isChUp(k)) { chpopMove(-1); return; }          // channel up/down surf the live list
     if (isChDown(k)) { chpopMove(1); return; }
   }
-  if (k === KEY.OK && !state.sidebarOpen && watchDelaySeconds(video) > LIVE_EDGE_SLACK_SEC) {
-    goLive();
-    return;
-  }
   // With the list open, OK belongs to the highlighted row, never to an alert.
   if (k === KEY.OK && state.notifyCurrent && !state.vod && !state.sidebarOpen) { activateNotify(); return; }
   // Rewind/fast-forward: a past video seeks; live rewinds along the stream's
@@ -248,6 +244,14 @@ document.addEventListener('keydown', function (e) {
     // one press pauses, the next resumes. The rest of the controls come up around
     // it, so the press after that can be a seek without hunting for the ladder.
     if (k === KEY.OK) { focusVodButtons(); toggleVodPlay(); return; }
+    return;
+  }
+  // Catch up only from ordinary viewing. A deliberate rewind keeps OK available
+  // to reopen the timeline, confirm another jump, or close the controls.
+  if (k === KEY.OK && state.current && !PB.rewound && !liveRecordingPending &&
+      liveSeek.base === null && liveBar.dragTarget === null && !(liveBar.focused && liveBarVisible()) &&
+      watchDelaySeconds(video) > LIVE_EDGE_SLACK_SEC) {
+    goLive();
     return;
   }
   // OK brought up the live timeline: Left/Right seek along it, Back puts it away.
@@ -1047,6 +1051,9 @@ function browseCardFromEvent(e) {
 /* Watching the video element for trouble */
 (function wireVideo() {
   var video = document.getElementById('video');
+  ['playing', 'pause', 'waiting', 'seeking', 'seeked', 'resize', 'emptied', 'error', 'ended', 'timeupdate'].forEach(function (event) {
+    video.addEventListener(event, updateLiveChip);
+  });
   video.addEventListener('error', function () {
     if (state.vod) { reloadVod(); return; }
     if (PB.active && state.current) recoverPlayback(state.current);
@@ -1090,6 +1097,7 @@ function browseCardFromEvent(e) {
   video.addEventListener('durationchange', function () { if (state.vod) applyVodResume(); });
   video.addEventListener('canplay', function () { if (state.vod) applyVodResume(); hideSpinner(); });
   video.addEventListener('timeupdate', function () {
+    if (PB.rewound && watchDelaySeconds(video) <= LIVE_EDGE_SLACK_SEC) PB.rewound = false;
     if (state.vod) { trackVodRecovery(); saveVodProgress(false); }
     else { tickLiveWatch(); saveLiveMark(false); }
   });

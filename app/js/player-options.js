@@ -132,11 +132,11 @@ function liveSeekRange(video) {
   var last = ranges.length - 1;
   return { start: ranges.start(last), end: ranges.end(last) };
 }
+function liveSyncPosition() {
+  try { return state.hls ? state.hls.liveSyncPosition : NaN; } catch (e) { return NaN; }
+}
 function liveTarget(video, range) {
-  var target = NaN;
-  if (state.hls) {
-    try { target = state.hls.liveSyncPosition; } catch (e) {}
-  }
+  var target = liveSyncPosition();
   if (typeof target !== 'number' || !isFinite(target) ||
       target < range.start || target > range.end) target = range.end - 1;
   return Math.max(range.start, Math.min(range.end - 0.1, target));
@@ -162,10 +162,19 @@ function liveStreamStartMs() {
 // deliberately plays a few segments back from the newest (on Kick that is ~20s),
 // so "live" is its sync position, not the raw edge of the playlist.
 function liveBehindSec(latency) {
-  var video = document.getElementById('video'), sync = NaN;
-  try { if (state.hls) sync = state.hls.liveSyncPosition; } catch (e) {}
+  var video = document.getElementById('video'), sync = liveSyncPosition();
   if (typeof sync === 'number' && isFinite(sync) && sync > 0) return Math.max(0, sync - (video.currentTime || 0));
   return latency;
+}
+// Only offer one-press catch-up when the normal HLS target can be reached in
+// the playhead's range. The raw playlist end includes the stream's hold-back.
+function watchDelaySeconds(video) {
+  if (!state.current || state.vod || PB.reloading || video.paused || video.ended || video.error ||
+      video.seeking || video.readyState < 3 || !(video.currentTime > 0)) return NaN;
+  var sync = liveSyncPosition(), range = liveSeekRange(video);
+  if (!range || typeof sync !== 'number' || !isFinite(sync) || sync <= 0 ||
+      sync < range.start || sync > range.end) return NaN;
+  return Math.max(0, sync - video.currentTime);
 }
 // Positions in seconds from the stream's start: `edge` is where live playback
 // sits (the right end of the timeline) and `cur` is the frame on screen.
@@ -319,6 +328,7 @@ function seekLiveTo(target) {
   var video = document.getElementById('video');
   var t = (video.currentTime || 0) + (target - p.cur);
   if (tryLiveBufferSeek(video, t)) {
+    PB.rewound = true;
     PB.userSeekUntil = Date.now() + 8000;      // a deliberate seek, not a freeze
     playVideo(video);
     drawLiveBar();
@@ -334,13 +344,10 @@ function goLive() {
   if (state.vod && state.vod.liveRewind) { exitVod(); return; }   // exitVod plays vodReturn
   if (!state.current) return;
   var video = document.getElementById('video');
-  var ranges = video.seekable, last = ranges.length - 1;
-  var range = last >= 0 ? { start: ranges.start(last), end: ranges.end(last) } : null;
+  var range = liveSeekRange(video);
+  PB.rewound = false;
   PB.userSeekUntil = Date.now() + 8000;
-  var target = range ? liveTarget(video, range) : state.hls && state.hls.liveSyncPosition;
-  if (typeof target === 'number' && isFinite(target) && target > 0) {
-    try { video.currentTime = target; } catch (e) {}
-  }
+  if (range) { try { video.currentTime = liveTarget(video, range); } catch (e) {} }
   playVideo(video);
   if (liveBarVisible()) drawLiveBar();
 }
@@ -633,44 +640,3 @@ function firstLivePinned(slug) {
   return null;
 }
 
-
-function watchStatus(video) {
-  if (video.error || video.ended) return video.error ? 'Playback error' : 'Ended';
-  if (video.readyState < 2 || video.seeking || (!state.vod && PB.reloading)) return 'Buffering';
-  if (video.paused) return 'Paused';
-  if (video.readyState < 3) return 'Buffering';
-  if (state.vod) return state.vod.liveRewind ? 'Rewound live stream' : 'Recording';
-  var behind = watchDelaySeconds(video);
-  if (!isFinite(behind)) return 'Checking live status';
-  return behind <= LIVE_EDGE_SLACK_SEC ? 'Live' : Math.round(behind) + 's behind';
-}
-function watchDelaySeconds(video) {
-  if (!state.current || state.vod || PB.reloading || video.paused || video.ended || video.error ||
-      video.seeking || video.readyState < 3 || !(video.currentTime > 0)) return NaN;
-  var sync = state.hls && state.hls.liveSyncPosition;
-  var ranges = video.seekable;
-  if (!(typeof sync === 'number' && isFinite(sync) && sync > 0)) {
-    if (!ranges || !ranges.length) return NaN;
-    sync = ranges.end(ranges.length - 1);
-  }
-  return sync > 0 && isFinite(sync) ? Math.max(0, sync - video.currentTime) : NaN;
-}
-function startWatchStatus() {
-  var badge = document.getElementById('watch-status'), video = document.getElementById('video');
-  function draw() {
-    if (document.hidden || (!state.current && !state.vod)) { badge.className = 'hidden'; return; }
-    var status = watchStatus(video);
-    var height = video.readyState >= 2 && !video.error ? video.videoHeight : 0;
-    var text = status + (height ? ' · ' + height + 'p' : '');
-    if (badge.textContent !== text) {
-      badge.textContent = text;
-      badge.setAttribute('data-live', String(status === 'Live'));
-    }
-    badge.className = '';
-  }
-  ['playing', 'waiting', 'pause', 'seeking', 'seeked', 'resize', 'emptied', 'error', 'ended'].forEach(function (event) {
-    video.addEventListener(event, draw);
-  });
-  setInterval(draw, 1000);
-  draw();
-}
