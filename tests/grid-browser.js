@@ -95,6 +95,20 @@ window.runGridTests = async function (assert) {
     getBrowseGrid().get(600).querySelector('.bname').dispatchEvent(new MouseEvent('click', { bubbles: true }));
     assert(selected === expected, 'deep Browse pointer activation opens the logical streamer');
 
+    browse.closedAt = 0; openBrowse();
+    browse.langs = ['Turkish'];
+    for (var page = 1; page <= 4; page++) {
+      var entries = range(50, function (i) {
+        var s = stream(50 * page + i);
+        s.language = page < 4 ? 'English' : 'Turkish';
+        return s;
+      });
+      request('page=' + page).cb(null, { data: entries });
+      await wait();
+    }
+    assert(browse.streams.length === 50 && browse.page === 5, 'filtered Browse reaches matches beyond the third page without any extra key');
+    closeBrowse(); browse.langs = [];
+
     browse.closedAt = 0; openBrowse(); var stale = request('page=1'); closeBrowse();
     openBrowse(); var current = request('page=1'); stale.cb(null, { data: [stream(4444)] });
     assert(!browse.raw.length && browse.fetching, 'closed Browse response cannot clear or replace a new request');
@@ -161,16 +175,20 @@ window.runGridTests = async function (assert) {
     vodRefresh.cb(null, [vod(999)].concat(range(399, vod)));
     assert(vodStableId(vods.list[vods.gridIdx]) === 'fixture-vod-301', 'VOD refresh retains focused recording identity');
     vods.zone = 'grid'; vodActivate();
+    var latest = vod(301);
+    latest.source = 'https://fixture.invalid/fresh-link.m3u8';
+    request('/videos').cb(null, [latest]);
+    assert(selected.v.source === latest.source, 'legacy grid playback resolves a fresh source at activation');
     assert(selected.v.video.uuid === 'fixture-vod-301' && selected.queue[selected.index] === selected.v, 'VOD activation preserves exact visible queue and absolute selection');
     openVods('fixture-errors'); request('/videos').cb(new Error('fixture failure'));
     assert(vods.error && getVodGrid().items[0].retry, 'failed VOD load has an actionable Retry card');
     vods.gridIdx = 0; vods.zone = 'grid'; vodActivate(); request('/videos').cb(null, []);
     assert(!vods.error && !getVodGrid().items.length && document.getElementById('vods-status').textContent === 'No past videos' && vods.zone === 'header', 'VOD Retry distinguishes a successful empty list');
     closeVods();
-    for (var cacheIndex = 0; cacheIndex < 6; cacheIndex++) {
+    for (var cacheIndex = 0; cacheIndex < VOD_CACHE_LIMIT + 2; cacheIndex++) {
       openVods('fixture-cache-' + cacheIndex); request('/videos').cb(null, [vod(cacheIndex)]); closeVods();
     }
-    assert(vodCatalogueOrder.length === 4 && !vodCatalogueCache['$fixture-cache-0'], 'warm VOD cache evicts oldest entries beyond four channels');
+    assert(vodCatalogueOrder.length === VOD_CACHE_LIMIT && !vodCatalogueCache['$fixture-cache-0'], 'warm VOD cache evicts oldest entries beyond the channel limit');
   } finally {
     if (host && host.parentNode) host.parentNode.removeChild(host);
     if (browse.open) closeBrowse(); if (cats.open) closeCats(); if (vods.open) closeVods();

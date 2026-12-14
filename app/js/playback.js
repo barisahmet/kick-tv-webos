@@ -29,7 +29,7 @@ function idleModeForNothing() {
 // Show the correct idle screen. On a brand new setup with no channels, open the
 // menu straight away so the Add row is right there.
 function showNothing() {
-  if (state.vod) return;                 // a past video is playing; never show an idle screen over it
+  if (state.current || state.vod) return;
   // The Add and confirm dialogs hide the idle screen so it does not show through
   // them, and bring it back when they close. A refresh in between leaves it hidden.
   if (state.mode === 'add' || state.mode === 'confirm') return;
@@ -56,24 +56,27 @@ function listResumableVods(max) {
   out.sort(function (a, b) { return (b.entry.updated || 0) - (a.entry.updated || 0); });
   return out.slice(0, max || 4);
 }
-// Resolve a saved recording against a fresh videos list (URLs expire) and play it.
+// Keep the original home tiles. A failed or partial lookup cannot prove a
+// recording was deleted, so only remove progress after a complete response.
+var homeRequest = null, homeSequence = 0;
 function openSavedVod(slug, id) {
   if (!state.ready || state.current || state.vod) return;
+  var sequence = ++homeSequence;
+  stopVodRequest(homeRequest);
   document.getElementById('idle-load').className = '';
-  serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
+  homeRequest = lookupRecording(slug, id, function (err, list, i) {
+    if (sequence !== homeSequence) return;
+    homeRequest = null;
     document.getElementById('idle-load').className = 'hidden';
-    if (state.current || state.vod) return;        // something else started meanwhile
-    var list = (Array.isArray(data) ? data : []).filter(playableVod);
-    for (var i = 0; i < list.length; i++) {
-      if (vodStableId(list[i]) === String(id)) {
-        vods.slug = slug; vods.list = list; vods.gridIdx = i;
-        state.vodReturn = state.current || state.vodReturn;
-        playVod(list[i], list.slice(), i, slug);
-        return;
-      }
+    if (state.current || state.vod || state.mode !== 'player' || anyPanelOpen() || state.sidebarOpen) return;
+    if (err) {
+      toast(err === 'missing' ? 'That video is no longer available' : 'Could not load that video');
+      if (err === 'missing') { clearVodProgress(slug + ':' + String(id)); clearLastVodMatch(slug, id); renderHome(); }
+      return;
     }
-    toast(err ? 'Could not load that video' : 'That video is no longer available');
-    if (!err) { clearVodProgress(slug + ':' + String(id)); renderHome(); }
+    vods.slug = slug; vods.list = list; vods.gridIdx = i;
+    state.vodReturn = state.current || state.vodReturn;
+    playVod(list[i], list.slice(), i, slug);
   });
 }
 // The mini home screen shown on the idle screen: a row of resumable recordings
@@ -145,6 +148,14 @@ function setBanner(msg) {
   hideSpinner();                 // the reconnecting banner replaces the plain buffering spinner
 }
 function teardownVideo() {
+  if (homeRequest) {
+    homeSequence++; stopVodRequest(homeRequest); homeRequest = null;
+    document.getElementById('idle-load').className = 'hidden';
+  }
+  cancelRecordingLookup();
+  cancelReturnCheck();
+  stopVodRequest(vodPlaylist.request); vodPlaylist.request = null; vodPlaylist.seq++;
+  PB.pendingRecovery = false; PB.userPaused = false;
   cancelVodNext();
   cancelRaid();                   // an offer to follow a raid belongs to what was playing
   if (wtw.open) closeWhatToWatch();
@@ -225,6 +236,11 @@ function loadChannel(slug, isRecovery, prefetchedRaw) {
   function handle(err, raw) {
     if (state.current !== slug || session !== PB.session) return;  // switched away, or an older session for the same channel
     PB.reloading = false;
+    if (isRecovery && PB.userPaused) {
+      PB.pendingRecovery = true;
+      PB.recoverCount = Math.max(0, PB.recoverCount - 1);
+      setBanner(''); return;
+    }
     if (err) {
       if (isRecovery) {
         // A lookup that could not reach Kick says nothing about the stream, so it
@@ -311,6 +327,8 @@ function livePoster(slug) {
   };
 }
 function attachStream(slug, url) {
+  if (PB.userPaused) { PB.pendingRecovery = true; return; }
+  PB.pendingRecovery = false;
   var video = document.getElementById('video');
   if (state.hls) { try { state.hls.destroy(); } catch (e) {} state.hls = null; }
   PB.netRetries = 0; PB.mediaRetries = 0;
@@ -331,6 +349,7 @@ function attachStream(slug, url) {
     hls.on(Hls.Events.ERROR, function (ev, data) {
       if (data && data.details) PB.lastError = data.details;
       if (state.hls !== hls || !data || !data.fatal) return;   // old stream, or not fatal, so ignore
+      if (PB.userPaused) { PB.pendingRecovery = true; return; }
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR) onNetworkError(slug, hls, data.details);
       else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) onMediaError(slug, hls, data.details);
       else recoverPlayback(slug);                              // nothing we can patch, reload it all
@@ -372,6 +391,11 @@ function attachStream(slug, url) {
   if (state.hls) startFreezeGuard(state.hls, function () { recoverPlayback(slug); });
 }
 function playVideo(video) {
+  PB.userPaused = false;
+  if (state.current && PB.pendingRecovery) {
+    PB.pendingRecovery = false;
+    recoverPlayback(state.current); return;
+  }
   try {
     var p = video.play();
     if (p && p.catch) p.catch(function () {});   // play() may be blocked or interrupted, watchdog covers it
@@ -409,10 +433,34 @@ function onMediaError(slug, hls, details) {
     recoverPlayback(slug);
   }
 }
-// Last resort. Throw away the current stream and load the channel from scratch
-// with a new playback link.
+var returnCheckTimer = null;
+function cancelReturnCheck() { clearTimeout(returnCheckTimer); returnCheckTimer = null; }
+// A foreground or network transition is not itself a playback failure.
+// Only rebuild the same live session if its clock actually stopped.
+function checkPlaybackOnReturn() {
+  var video = document.getElementById('video'), slug = state.current;
+  if (!slug || !PB.active || PB.reloading || document.hidden || video.seeking || Date.now() < PB.userSeekUntil) return;
+  if (PB.userPaused || video.ended) return;
+  if (PB.reconnectTimer || video.error) {
+    clearTimeout(PB.reconnectTimer); PB.reconnectTimer = null;
+    cancelReturnCheck(); recoverPlayback(slug); return;
+  }
+  if (returnCheckTimer) return;
+  var session = PB.session, hls = state.hls, was = video.currentTime;
+  // The OS can pause media while suspended. Only the viewer's pause is sticky.
+  if (video.paused) playVideo(video);
+  returnCheckTimer = setTimeout(function () {
+    returnCheckTimer = null;
+    if (state.current !== slug || session !== PB.session || state.hls !== hls || !PB.active || PB.reloading ||
+        document.hidden || PB.userPaused || video.ended || video.seeking || Date.now() < PB.userSeekUntil) return;
+    if (Math.abs(video.currentTime - was) < 0.05) recoverPlayback(slug);
+  }, 2400);
+}
+// Last resort: load this channel again with a fresh playback link.
 function recoverPlayback(slug) {
   if (state.current !== slug || PB.reloading) return;
+  cancelReturnCheck();
+  if (PB.userPaused) { PB.pendingRecovery = true; return; }
   PB.recoverCount = (PB.recoverCount || 0) + 1;
   PB.reconnects++;
   if (PB.recoverCount > 3) { advanceOrIdle(slug); return; }   // it keeps failing: treat as ended
@@ -488,7 +536,8 @@ function startWatchdog(slug) {
   PB.watchdog = setInterval(function () {
     if (state.current !== slug || !PB.active) { stopWatchdog(); return; }
     var video = document.getElementById('video');
-    if (video.paused) { PB.stallCount = 0; return; }   // they paused it, so this is not a freeze
+    if (document.hidden || PB.userPaused || video.ended) { PB.stallCount = 0; return; }
+    if (video.paused) { PB.stallCount = 0; checkPlaybackOnReturn(); return; }
     if (video.seeking || Date.now() < PB.userSeekUntil) {
       PB.lastTime = video.currentTime;
       PB.stallCount = 0;
@@ -567,9 +616,22 @@ function stopFreezeGuard() {
   if (freezeGuard.video) freezeGuard.video.removeEventListener('seeking', freezeGuard.onSeek);
   freezeGuard.video = null; freezeGuard.onSeek = null;
 }
+var switchSequence = 0;
 function switchTo(slug, keepSidebar) {
   if (!slug) return;
-  var c = state.channels[slug];
+  var c = state.channels[slug], sequence = ++switchSequence;
+  if (c && (c.loading || c.unavailable)) {
+    var session = PB.session;
+    apiGet(slug, function (err, raw) {
+      var focus = state.sideItems[state.sideFocus];
+      if (sequence !== switchSequence || session !== PB.session || !state.sidebarOpen ||
+          !focus || focus.slug !== slug || anyPanelOpen() || document.hidden) return;
+      if (err) { toast('Channel unavailable. Select to retry.'); return; }
+      var fresh = state.channels[slug] = normalize(slug, raw);
+      if (fresh.live && fresh.playbackUrl) play(slug, false, raw); else openVods(slug);
+    });
+    return;
+  }
   if (c && !c.live) { openVods(slug); return; }   // offline: show the channel's past videos
   if (keepSidebar) resetIdle(); else closeSidebar();
   if (slug !== state.current) play(slug);

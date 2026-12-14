@@ -54,14 +54,14 @@ function fmtOfflineFor(ms) {
 // Under a day reads plain "Offline" — nobody needs telling a channel has been off
 // since this morning. The never-seen line drops the "Offline · " prefix: with it,
 // the text overran the row and ellipsised away the very date it exists to show.
-function offlineLabel(slug) {
+function offlineLabel(slug, firstRun) {
   var ts = getLastLive()[slug];
   if (ts) {
     var ago = Date.now() - ts;
     if (ago < 86400000) return 'Offline';
     return 'Offline for ' + fmtOfflineFor(ago);
   }
-  return 'Never live since ' + fmtShortDate(getFirstRun());
+  return 'Never live since ' + fmtShortDate(firstRun || getFirstRun());
 }
 
 /* Past videos (VOD) popup and playback.
@@ -75,15 +75,15 @@ var VOD_PROGRESS_LIMIT = 100;
 var vodProgressLastWrite = 0;
 // Keep only a stable recording identity for startup recovery. Playback URLs
 // expire, so boot always resolves this identity against a fresh videos list.
-function vodStableId(v) {
-  var nested = v && v.video;
-  var id = null;
-  if (nested && nested.uuid != null && nested.uuid !== '') id = nested.uuid;
-  else if (nested && nested.id != null && nested.id !== '') id = nested.id;
-  else if (v && v.uuid != null && v.uuid !== '') id = v.uuid;
-  else if (v && v.id != null && v.id !== '') id = v.id;
-  return id == null ? null : String(id);
+function vodIds(v) {
+  var nested = v && v.video, ids = [];
+  if (v) [nested && nested.uuid, nested && nested.id, v.uuid, v.id, v.vod_id].forEach(function (id) {
+    if ((typeof id === 'string' && id) || (typeof id === 'number' && isFinite(id))) ids.push(String(id));
+  });
+  return ids;
 }
+function vodStableId(v) { return vodIds(v)[0] || null; }
+function vodMatchesId(v, id) { return vodIds(v).indexOf(String(id)) !== -1; }
 function clearLastVod() {
   try { localStorage.removeItem(LAST_VOD_KEY); } catch (e) {}
 }
@@ -97,7 +97,7 @@ function loadLastVod() {
   return null;
 }
 function saveLastVod(slug, v, name) {
-  var id = vodStableId(v);
+  var id = vodProgressId(slug, v);
   if (!slug || !id) { clearLastVod(); return; }
   try {
     localStorage.setItem(LAST_VOD_KEY, JSON.stringify({
@@ -140,8 +140,21 @@ function writeVodProgress(data) {
     }
   } catch (e) {}
 }
+function vodProgressId(slug, v) {
+  var ids = vodIds(v), id = ids[0];
+  // A recording can change its primary ID after the legacy API recovers.
+  // Reuse the existing key so later writes do not create a second card.
+  if (ids.length > 1) {
+    var items = loadVodProgress().items, newest = null;
+    ids.forEach(function (candidate) {
+      var saved = items[slug + ':' + candidate];
+      if (saved && (!newest || (saved.updated || 0) > (newest.updated || 0))) { newest = saved; id = candidate; }
+    });
+  }
+  return id || null;
+}
 function vodProgressKey(slug, v) {
-  var id = vodStableId(v);
+  var id = vodProgressId(slug, v);
   if (!id && v && (v.created_at || v.duration)) {
     id = String(v.created_at || '') + '|' + String(v.duration || '');
   }
@@ -466,13 +479,76 @@ function getVodGrid() {
   } });
   return vodGridView;
 }
+var VOD_CACHE_MS = 300000, VOD_CACHE_LIMIT = 8;
 function rememberVodCatalogue() {
-  if (!vods.slug || !vods.listAll || !vods.loadedAt) return;
-  var slug = vods.slug, at = vodCatalogueOrder.indexOf(slug);
-  if (at !== -1) vodCatalogueOrder.splice(at, 1); vodCatalogueOrder.push(slug);
-  vodCatalogueCache['$' + slug] = { list: vods.listAll, hidden: vods.hidden, capped: vods.capped, loadedAt: vods.loadedAt,
-    focusKey: vods.focusKey, gridIdx: vods.gridIdx, scrollTop: document.getElementById('vods-grid').scrollTop };
-  while (vodCatalogueOrder.length > 4) delete vodCatalogueCache['$' + vodCatalogueOrder.shift()];
+  var entry = vodCatalogueCache['$' + vods.slug];
+  if (!entry || !vods.loadedAt || entry.loadedAt !== vods.loadedAt) return;
+  entry.focusKey = vods.focusKey; entry.gridIdx = vods.gridIdx;
+  entry.scrollTop = document.getElementById('vods-grid').scrollTop;
+}
+function cachedCatalogue(slug) {
+  var entry = vodCatalogueCache['$' + slug];
+  return entry && Date.now() - entry.loadedAt < VOD_CACHE_MS ? entry : null;
+}
+function cacheCatalogue(slug, result) {
+  var at = vodCatalogueOrder.indexOf(slug);
+  if (at !== -1) vodCatalogueOrder.splice(at, 1);
+  vodCatalogueOrder.push(slug);
+  var old = vodCatalogueCache['$' + slug];
+  vodCatalogueCache['$' + slug] = { list: result.list, loadedAt: result.loadedAt, hidden: result.hidden,
+    capped: result.capped, focusKey: old && old.focusKey, gridIdx: old && old.gridIdx || 0,
+    scrollTop: old && old.scrollTop || 0 };
+  while (vodCatalogueOrder.length > VOD_CACHE_LIMIT) delete vodCatalogueCache['$' + vodCatalogueOrder.shift()];
+}
+function stopVodRequest(request) {
+  if (typeof request === 'function') request();
+  else if (request && request.cancel) request.cancel();
+}
+// Keep expiring URLs out of the grid, recommendation rows and playback queue.
+// An old recording with no identity cannot be resolved later or shared.
+function vodMetadata(v) {
+  if (!v.source || !vodStableId(v)) return v;
+  var copy = vodEntryOf(v);
+  if (!copy.vod_id) copy.direct = true;
+  delete copy.source;
+  return copy;
+}
+function requestCatalogue(slug, priority, cb) {
+  return serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
+    if (err || !Array.isArray(data)) { cb(err || 'parse'); return; }
+    var list = [], hidden = 0, seen = Object.create(null), partial = !!data.cataloguePartial;
+    data.forEach(function (src) {
+      if (!src || typeof src !== 'object' || Array.isArray(src)) { partial = true; return; }
+      if (!playableVod(src)) { hidden++; return; }
+      var key = vodCatalogueKey(src);
+      if (seen[key]) return;
+      seen[key] = true;
+      list.push(vodEntryOf(src));
+    });
+    var result = { list: list.slice(0, VOD_CATALOGUE_LIMIT).map(vodMetadata), hidden: hidden, loadedAt: Date.now(),
+      partial: partial, capped: list.length > VOD_CATALOGUE_LIMIT };
+    if (!partial && !result.list.some(function (v) { return !!v.source; })) cacheCatalogue(slug, result);
+    cb(null, result, list);
+  }, { priority: priority });
+}
+// A cache hit can resolve a modern recording by ID, never a signed URL.
+// A miss, a legacy URL or a capped list needs a fresh check. Only two
+// successful endpoints together can establish that a recording has gone.
+function lookupRecording(slug, id, cb) {
+  function match(list) {
+    for (var i = 0; i < list.length; i++) if (vodMatchesId(list[i], id)) return i;
+    return -1;
+  }
+  var cached = cachedCatalogue(slug), index = cached ? match(cached.list) : -1;
+  if (index >= 0 && cached.list[index].vod_id) { cb(null, cached.list.slice(), index); return null; }
+  return requestCatalogue(slug, 0, function (err, result, list) {
+    if (err) { cb('retry'); return; }
+    var i = match(list);
+    if (i < 0) { cb(result.partial ? 'retry' : 'missing'); return; }
+    var queue = list.map(vodMetadata);
+    queue[i] = list[i];
+    cb(null, queue, i);
+  });
 }
 var VOD_COLS = 4;
 function setVodStatus(msg) { document.getElementById('vods-status').textContent = msg || ''; }
@@ -565,9 +641,8 @@ function openVods(slug) {
   if (!state.ready || !slug) return;
   if (browse.open) closeBrowse();
   if (settings.open) closeSettings();
-  if (vods.open) rememberVodCatalogue();
-  var oldSlug = vods.slug, cached = vodCatalogueCache['$' + slug];
-  var warm = cached && Date.now() - cached.loadedAt < 300000;
+  if (vods.open) { rememberVodCatalogue(); stopVodRequest(vods.request); cancelVodActivation(); }
+  var oldSlug = vods.slug, cached = cachedCatalogue(slug);
   vods.open = true; vods.session++; vods.slug = slug; vods.zone = 'grid'; vods.error = false;
   vods.loading = false; vods.hideWatched = loadVodHideWatchedPref();
   state.vodReturn = state.current || state.vodReturn;
@@ -577,9 +652,10 @@ function openVods(slug) {
   document.getElementById('vods-title').textContent = 'Past videos - ' + name;
   renderVodFilterChip();
   var view = getVodGrid(); view.dirty = true;
-  if (warm) {
+  if (cached) {
     vods.listAll = cached.list; vods.list = []; vods.hidden = cached.hidden; vods.capped = cached.capped; vods.loadedAt = cached.loadedAt;
     vods.gridIdx = cached.gridIdx; vods.focusKey = cached.focusKey;
+    resolveLiveMark(slug, vods.listAll);
     applyVodFilter();
     if (oldSlug !== slug) view.clear();
     view.container.scrollTop = cached.scrollTop;
@@ -593,7 +669,8 @@ function openVods(slug) {
 // The fields the app keeps from one of Kick's /videos records.
 function vodEntryOf(src) {
   return { id: src.id, uuid: src.uuid, video: src.video ? { id: src.video.id, uuid: src.video.uuid, thumb: src.video.thumb } : null,
-    source: src.source, vod_id: src.vod_id, session_title: src.session_title || '', duration: src.duration || 0, views: src.views || 0,
+    source: src.source, vod_id: typeof src.vod_id === 'string' && /^[0-9A-Za-z-]{8,64}$/.test(src.vod_id) ? src.vod_id : '',
+    session_title: src.session_title || '', duration: src.duration || 0, views: src.views || 0,
     thumbnail: src.thumbnail || null, categories: src.categories && src.categories[0] ? [{ name: src.categories[0].name || '', slug: src.categories[0].slug || '' }] : [],
     created_at: src.created_at || '', is_live: !!src.is_live };
 }
@@ -602,25 +679,22 @@ function loadVods(quiet) {
   var ses = vods.session, slug = vods.slug;
   vods.loading = true; vods.error = false;
   if (!quiet && vods.listAll.length) renderVods(true);
-  serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
+  vods.request = requestCatalogue(slug, quiet ? 2 : 1, function (err, result) {
     if (ses !== vods.session || !vods.open || slug !== vods.slug) return;
-    vods.loading = false;
-    if (err || !Array.isArray(data)) { vods.error = true; renderVods(true); return; }
-    var all = [], hidden = 0, seen = {};
-    for (var i = 0; i < data.length; i++) {
-      var src = data[i];
-      if (!src || !playableVod(src)) { hidden++; continue; }
-      var key = vodCatalogueKey(src);
-      if (seen['$' + key]) continue; seen['$' + key] = true;
-      if (all.length < VOD_CATALOGUE_LIMIT) all.push(vodEntryOf(src));
+    vods.loading = false; vods.request = null;
+    if (err) { vods.error = true; renderVods(true); return; }
+    vods.error = result.partial;
+    if (!result.partial || !vods.listAll.length) {
+      vods.listAll = result.list; vods.hidden = result.hidden; vods.capped = result.capped; vods.loadedAt = result.loadedAt;
     }
-    vods.listAll = all; vods.hidden = hidden; vods.capped = data.length - hidden > VOD_CATALOGUE_LIMIT; vods.loadedAt = Date.now();
-    try { resolveLiveMark(slug, vods.listAll); } catch (e) {}
-    applyVodFilter(); renderVods(!!quiet); rememberVodCatalogue();
-  }, { priority: quiet ? 2 : 1 });
+    if (!result.partial) resolveLiveMark(slug, vods.listAll);
+    applyVodFilter(); renderVods(!!quiet);
+    if (!result.partial) rememberVodCatalogue();
+  });
 }
 function closeVods() {
   rememberVodCatalogue(); vods.open = false; vods.session++; vods.loading = false;
+  stopVodRequest(vods.request); vods.request = null; cancelVodActivation();
   document.getElementById('vods').className = 'hidden';
   if (typeof flushChatRender === 'function') flushChatRender();
 }
@@ -718,14 +792,33 @@ function vodMove(dx, dy) {
   else vods.gridIdx = catalogueMove(vods.gridIdx, getVodGrid().items.length, VOD_COLS, dx, dy);
   applyVodFocus();
 }
+function cancelVodActivation() {
+  var activation = vods.activation;
+  vods.activation = null;
+  if (activation) stopVodRequest(activation.request);
+}
 function vodActivate() {
   if (vods.zone === 'header') { if (vods.headerIdx) closeVods(); else toggleVodHideWatched(); return; }
   if (vods.gridIdx >= vods.list.length) { if (vods.error) loadVods(false); return; }
   rememberVodCatalogue();
   var v = vods.list[vods.gridIdx];
+  if (v && v.direct) {
+    var ses = vods.session, index = vods.gridIdx;
+    cancelVodActivation();
+    var activation = vods.activation = {};
+    setVodStatus('Opening video...');
+    activation.request = lookupRecording(vods.slug, vodStableId(v), function (err, list, i) {
+      if (ses !== vods.session || !vods.open || vods.activation !== activation) return;
+      vods.activation = null; setVodStatus('');
+      if (vods.gridIdx !== index || !vodMatchesId(vods.list[index], vodStableId(v)) || vods.zone !== 'grid') return;
+      if (err) { setVodStatus(err === 'missing' ? 'Video no longer available' : 'Could not load video. Select to retry.'); return; }
+      var queue = vods.list.slice(); queue[index] = list[i];
+      closeVods(); playVod(queue[index], queue, index, vods.slug);
+    });
+    return;
+  }
   if (playableVod(v)) {
-    vods.open = false;
-    document.getElementById('vods').className = 'hidden';
+    closeVods();
     // Capture this exact list as the auto-advance queue. The global VOD browser
     // can later be opened for another streamer without changing what comes next.
     playVod(v, vods.list.slice(), vods.gridIdx, vods.slug);
@@ -758,7 +851,7 @@ function playVod(v, queue, queueIndex, slug, opts) {
                 title: v.session_title || 'Past video',
                 name: (state.channels[vodSlug] && state.channels[vodSlug].name) || vodSlug,
                 queue: playQueue, queueIndex: playIndex,
-                markerId: vodStableId(v),
+                markerId: vodProgressId(vodSlug, v),
                 poster: vodThumb(v),      // shown while the first frame decodes
 
                 key: progressKey, resumeAt: resumeAt, resumeApplied: false,
@@ -792,7 +885,7 @@ function playVod(v, queue, queueIndex, slug, opts) {
 function nextQueuedVod(vodState) {
   if (!vodState || !Array.isArray(vodState.queue)) return null;
   for (var i = (vodState.queueIndex || 0) + 1; i < vodState.queue.length; i++) {
-    if (playableVod(vodState.queue[i]) && (!settings.autoSkipWatched ||
+    if ((playableVod(vodState.queue[i]) || (vodState.queue[i] && vodState.queue[i].direct)) && (!settings.autoSkipWatched ||
         !vodWatchedInfo(vodState.slug, vodState.queue[i], loadVodProgress().items).watched)) {
       return { item: vodState.queue[i], index: i };
     }
@@ -815,7 +908,15 @@ function advanceVodOrExit() {
 }
 var vodNext = { open: false, owner: null, next: null, timer: null, deadline: 0, focus: 1,
                 waitOwner: null, waitTimer: null };
+function suspendVodNext() {
+  var owner = vodNext.owner || vodNext.waitOwner || (vodNext.pending && vodNext.pending.owner);
+  cancelVodNext();
+  if (owner && owner === state.vod && owner.ending && settings.autoadvance) waitToOfferVodNext(owner);
+}
 function cancelVodNext() {
+  var pending = vodNext.pending;
+  vodNext.pending = null;
+  if (pending) stopVodRequest(pending.request);
   clearInterval(vodNext.timer); vodNext.timer = null; vodNext.open = false;
   vodNext.owner = null; vodNext.next = null;
   clearInterval(vodNext.waitTimer); vodNext.waitTimer = null; vodNext.waitOwner = null;
@@ -833,7 +934,7 @@ function tickVodNextWait() {
   var owner = vodNext.waitOwner;
   if (!owner) return;
   if (state.vod !== owner || !owner.ending) { cancelVodNext(); return; }   // it moved on by other means
-  if (document.hidden || anyPanelOpen()) return;
+  if (document.hidden || state.sidebarOpen || anyPanelOpen()) return;
   cancelVodNext();
   advanceVodOrExit();        // decided afresh: the setting or the queue may have changed meanwhile
 }
@@ -843,7 +944,7 @@ function showVodNext(owner, next) {
   cancelVodNext();
   if (document.hidden) return false;
   // An existing library/settings panel belongs to the viewer; do not replace it.
-  if (anyPanelOpen()) return false;
+  if (state.sidebarOpen || anyPanelOpen()) return false;
   vodNext.open = true; vodNext.owner = owner; vodNext.next = next; vodNext.focus = 1;
   vodNext.deadline = Date.now() + 10000;
   document.getElementById('vod-next-title').textContent = next.item.session_title || 'Past video';
@@ -874,7 +975,18 @@ function playVodNext() {
   if (state.vod !== owner || document.hidden || !settings.autoadvance) { cancelVodNext(); return; }
   var next = nextQueuedVod(owner);
   cancelVodNext();
-  if (next) playVod(next.item, owner.queue, next.index, owner.slug);
+  if (next && next.item.direct) {
+    var pending = vodNext.pending = { owner: owner };
+    pending.request = lookupRecording(owner.slug, vodStableId(next.item), function (err, list, i) {
+      if (vodNext.pending !== pending) return;
+      vodNext.pending = null;
+      if (state.vod !== owner || !owner.completed || !owner.ending || !settings.autoadvance) return;
+      if (document.hidden || state.sidebarOpen || anyPanelOpen()) { waitToOfferVodNext(owner); return; }
+      if (err) { toast('Could not load the next video'); return; }
+      var queue = owner.queue.slice(); queue[next.index] = list[i];
+      playVod(list[i], queue, next.index, owner.slug);
+    });
+  } else if (next) playVod(next.item, owner.queue, next.index, owner.slug);
   else exitVod();
 }
 function vodNextKey(k) {
@@ -900,8 +1012,10 @@ function resolveVodPlaylist(vod) {
   if (state.hls) { try { state.hls.destroy(); } catch (e) {} state.hls = null; }
   setPosterStill(vod.poster);     // the still shows while the playlist is fetched
   var seq = ++vodPlaylist.seq;
-  serviceRequest('vodPlayback', { id: vod.vodId, slug: vod.slug }, function (err, data) {
+  stopVodRequest(vodPlaylist.request);
+  vodPlaylist.request = serviceRequest('vodPlayback', { id: vod.vodId, slug: vod.slug }, function (err, data) {
     if (seq !== vodPlaylist.seq || state.vod !== vod) return;     // left, or a newer start
+    vodPlaylist.request = null;
     var url = !err && vodPlaylistUrl(data);
     if (url) attachVod(url);
     else reloadVod();             // bounded: reloadVod gives up after a few tries
@@ -990,7 +1104,7 @@ function reloadVod() {
   if (isFinite(video.currentTime) && video.currentTime > 0) state.vod.resumeAt = Math.max(0, video.currentTime - 1);
   state.vod.retries = (state.vod.retries || 0) + 1;
   PB.reconnects++;
-  if (state.vod.retries > 4) { toast('Playback error'); exitVod(); return; }
+  if (state.vod.retries > 4) { toast('Playback error'); exitVod(true); return; }
   setBanner('Reconnecting...');
   attachVod(state.vod.source);
 }
@@ -1017,15 +1131,15 @@ function trackVodRecovery() {
   vod.recoveryAt = now;
   if (vod.healthySeconds >= 10) { vod.retries = 0; vod.mediaRecoveries = 0; resetVodRecovery(); }
 }
-function exitVod() {
+function exitVod(preserveMarker) {
   var back = state.vodReturn;
   var leaving = state.vod;
   teardownVideo();
-  if (leaving) clearLastVodMatch(leaving.slug, leaving.markerId);
+  if (leaving && preserveMarker !== true) clearLastVodMatch(leaving.slug, leaving.markerId);
   state.vod = null;
   state.vodReturn = null;
   setBanner('');
-  if (back && state.channels[back] && state.channels[back].live) play(back);
+  if (back && state.channels[back] && state.channels[back].live) play(back, preserveMarker === true);
   else { disconnectChat(); state.current = null; applyStreamerChatPreferences(); updateGear(); showNothing(); }
 }
 /* Rapid seek presses accumulate (+30, +60, +90...) and apply as one jump after

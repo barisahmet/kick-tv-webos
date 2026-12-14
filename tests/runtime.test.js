@@ -272,3 +272,23 @@ test('full nearby image registries preserve admitted images across excess-node r
   assert.deepEqual(nodes.filter(el => el._uiImage).map(el => el.getAttribute('data-ui-src')), admitted, 'capacity skips excess instead of evicting nearby records');
   assert.deepEqual(nodes.filter(el => el.src).map(el => el.src), loaded); assert.equal(h.startedImages.length, 96);
 });
+
+test('overlapping chat scans share one tree traversal and viewport measurement per frame', () => {
+  const h = harness(), scroller = h.element(), lines = h.element();
+  h.root.appendChild(scroller); scroller.appendChild(lines);
+  scroller.clientHeight = 60; scroller.scrollHeight = 2000;
+  let bounds = 0, scans = 0;
+  scroller.getBoundingClientRect = function () { bounds++; return this.rect; };
+  for (const target of [scroller, lines]) {
+    const original = target.querySelectorAll;
+    target.querySelectorAll = function () { scans++; return original.call(this); };
+  }
+  for (let i = 0; i < 160; i++) {
+    const node = h.element('img', i < 120 ? 2500 : 8); node.className = 'chat-emote';
+    node.setAttribute('data-ui-src', '/wave' + i); lines.appendChild(node);
+  }
+  h.UIImages.scanSoon(lines); h.UIImages.scanSoon(scroller); h.UIImages.scanSoon(lines); h.tick(16);
+  assert.equal(bounds, 1); assert.equal(scans, 1);
+  h.UIImages.scanSoon(scroller); h.UIImages.scanSoon(lines); h.tick(16);
+  assert.equal(bounds, 2); assert.equal(scans, 2);
+});

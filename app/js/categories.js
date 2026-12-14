@@ -41,7 +41,7 @@ function openCats() {
   if (!browse.open) return;
   var warm = cats.list.length && Date.now() - (cats.loadedAt || cats.closedAt) < 300000;
   cats.open = true; cats.session++; cats.fetching = false; cats.searching = false; cats.refreshing = false;
-  clearTimeout(browsePeekTimer);
+  cancelBrowsePeek();
   cats.zone = 'grid';
   document.getElementById('cats').className = ''; showCursor();
   if (warm) {
@@ -75,7 +75,7 @@ function closeCats() {
   try { document.getElementById('cats-search').blur(); } catch (e) {}
   document.getElementById('cats').className = 'hidden';
   if (typeof flushChatRender === 'function') flushChatRender();
-  scheduleBrowseFill();
+  scheduleBrowsePeek(); scheduleBrowseFill();
 }
 // Static tiles preserve the catalogue geometry while the first page loads.
 function renderCatsSkeletons() { catalogueSkeletons(getCatsGrid(), 'cats'); }

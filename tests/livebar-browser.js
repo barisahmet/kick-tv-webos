@@ -2,6 +2,10 @@
 window.runLivebarTests = async function (assert) {
   function kickTime(ms) { return new Date(ms).toISOString().replace('T', ' ').slice(0, 19); }
   function key(code) { document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: code, bubbles: true })); }
+  function ranges(pairs) {
+    return { length: pairs.length, start: function (i) { return pairs[i][0]; }, end: function (i) { return pairs[i][1]; } };
+  }
+  var video = document.getElementById('video');
   var saved = { serviceGet: serviceGet, playVod: playVod, exitVod: exitVod, attachVod: attachVod };
   var requests = [], played = null, exited = 0, attached = null;
   try {
@@ -89,6 +93,16 @@ window.runLivebarTests = async function (assert) {
     assert(!liveBarVisible(), 'closing the list hides the timeline with the info bar');
 
     // Dragging the handle with the pointer previews, then seeks once on release.
+    // After a long watch webOS reports the whole session as seekable, even
+    // though only the last half minute of playback remains in the buffer.
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, writable: true, value: 3000 },
+      readyState: { configurable: true, value: 4 },
+      seekable: { configurable: true, value: ranges([[0, 3020]]) },
+      buffered: { configurable: true, writable: true, value: ranges([[2968, 3020]]) },
+      play: { configurable: true, value: function () {} }
+    });
+    state.hls = { liveSyncPosition: 3000, latency: 20 };
     played = null; requests = [];
     showOverlay(state.channels.alpha);
     var track = document.getElementById('livebar-track'), r = track.getBoundingClientRect();
@@ -109,8 +123,34 @@ window.runLivebarTests = async function (assert) {
     assert(!state.sidebarOpen, 'dragging does not pull the channel list open');
     mouse('mouseup', r.left + r.width / 2);
     assert(liveBar.dragTarget === null, 'release ends the drag');
-    assert(requests.filter(function (q) { return q.path.indexOf('/videos') !== -1; }).length === 1, 'release seeks once, into the recording');
+    videos = requests.filter(function (q) { return q.path.indexOf('/videos') !== -1; });
+    assert(videos.length === 1 && video.currentTime === 3000, 'dragging beyond the buffer opens the recording once even when the target is seekable');
+    videos[0].cb(null, [{ is_live: true, created_at: state.channels.alpha.startedAt, source: '', vod_id: 'live-recording' }]);
+    assert(played && played.v.vod_id === 'live-recording' && played.opts.liveRewind &&
+      Math.abs(played.opts.resumeAt - livePositions().edge / 2) < 5, 'the recording starts at the dragged position on the stream timeline');
+
+    requests = [];
+    key(37); applyLiveSeek();
+    assert(!requests.length && Math.abs(video.currentTime - 2970) < 1, 'a buffered 30-second step stays on the live player');
+    goLive();
+    assert(video.currentTime === 3000, 'Go live still seeks to the sync position');
+    video.buffered = ranges([[2890, 2920], [2968, 3020]]);
+    key(412); applyLiveSeek();
+    assert(liveRecordingPending && video.currentTime === 3000, 'the remote rewind key uses the recording for a gap in the buffer');
+    goLive();
+    assert(!liveRecordingPending, 'Go live cancels the recording lookup');
+    seekLiveTo(livePositions().cur - 90);
+    assert(liveRecordingPending && video.currentTime === 3000, 'a disconnected older buffer cannot play through to live');
+    cancelRecordingLookup();
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true, get: function () { return 3000; }, set: function () { throw new Error('seek rejected'); }
+    });
+    seekLiveTo(livePositions().cur - 20);
+    assert(liveRecordingPending, 'a rejected local seek falls back to the recording');
+    cancelRecordingLookup();
   } finally {
+    delete video.currentTime; delete video.readyState; delete video.seekable; delete video.buffered; delete video.play;
+    state.hls = null;
     serviceGet = saved.serviceGet; playVod = saved.playVod; exitVod = saved.exitVod; attachVod = saved.attachVod;
   }
 };

@@ -39,5 +39,18 @@ window.runPhoneaddTests = function (assert) {
     assert(/1/.test(result) && status() === result, 'refreshing the page does not wipe the result from the TV');
     pollBackup();
     assert(last('sharePoll').params.state === 'idle', 'and the popup has nothing to do again');
+    last('sharePoll').cb(null, { running: true, inbox: { kind: 'names', data: ['queued-a'] } });
+    pollBackup();
+    last('sharePoll').cb(null, { running: true, inbox: { kind: 'names', data: ['queued-b'] } });
+    backupKey(KEY.OK);
+    requests[requests.length - 1].cb(null, { user: { username: 'Queued A' } });
+    var handoff = last('shareStart');
+    assert(handoff.params.slugs.indexOf('queued-a') !== -1 && handoff.params.state === 'asking' &&
+      backup.inbox.slugs[0] === 'queued-b', 'shareStart keeps the phone polling between queued A and B');
+    handoff.cb(null, up);
+    backupKey(KEY.OK);
+    requests[requests.length - 1].cb(null, { user: { username: 'Queued B' } });
+    assert(last('shareStart').params.slugs.indexOf('queued-b') !== -1 && last('shareStart').params.state === 'idle',
+      'shareStart reports idle only after the final submission finishes');
   } finally { closeBackup(); serviceGet = realApi; fetchFavorites = realFetch; lunaCall = realLuna; }
 };

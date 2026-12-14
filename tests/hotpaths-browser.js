@@ -1,7 +1,7 @@
 window.runHotpathsTests = async function (assert) {
   var realService = serviceGet, realFrame = loadPreviewFrame, requests = [], frames = [], callbacks = 0;
   serviceGet = function (path, done, options) { requests.push({ path: path, done: done, options: options }); };
-  loadPreviewFrame = function (url, done) { frames.push({ url: url, done: done }); };
+  loadPreviewFrame = function (url, knownTag, done) { frames.push({ url: url, knownTag: knownTag, done: done }); };
   previewCache = {}; previewPending = Object.create(null);
   try {
     fetchPreviewUrl('one', function () { callbacks++; });
@@ -9,18 +9,27 @@ window.runHotpathsTests = async function (assert) {
     assert(requests.length === 1, 'two preview consumers share one request');
     requests[0].done(null, { livestream: { thumbnail: { url: 'fixture:one' } } });
     assert(callbacks === 0 && frames.length === 1, 'preview consumers wait for image preparation');
-    frames[0].done(fixtureFrame(), null);
-    assert(callbacks === 2 && previewCache.one.ready, 'prepared preview reaches both consumers');
+    frames[0].done(fixtureFrame(), null, '"e1"');
+    assert(callbacks === 2 && previewCache.one.ready && previewCache.one.etag === '"e1"', 'prepared preview reaches both consumers');
+    // Kick keeps one address per channel and swaps the picture behind it.
+    var first = previewCache.one;
     fetchPreviewUrl('one'); requests[1].done(null, { livestream: { thumbnail: { url: 'fixture:one' } } });
-    assert(frames.length === 1, 'unchanged thumbnail reuses the decoded frame');
-    fetchPreviewUrl('one'); requests[2].done(null, { livestream: { thumbnail: { url: 'fixture:new' } } });
-    frames[1].done(null, null);
-    assert(previewCache.one.url === 'fixture:one' && previewCache.one.ready, 'failed refresh preserves the last good frame');
+    assert(frames.length === 2 && frames[1].knownTag === '"e1"', 'the same address is asked again, with the frame it already has');
+    frames[1].done(null, null, '"e1"');
+    assert(previewCache.one === first, 'an unchanged picture keeps the decoded frame');
+    fetchPreviewUrl('one'); requests[2].done(null, { livestream: { thumbnail: { url: 'fixture:one' } } });
+    frames[2].done(fixtureFrame(), null, '"e2"');
+    assert(previewCache.one !== first && previewCache.one.etag === '"e2"', 'a new picture behind the same address replaces the frame');
+    var second = previewCache.one;
+    fetchPreviewUrl('one'); requests[3].done(null, { livestream: { thumbnail: { url: 'fixture:new' } } });
+    assert(frames[3].knownTag === null, 'a different address is never matched against the old ETag');
+    frames[3].done(null, null);
+    assert(previewCache.one === second && previewCache.one.ready, 'failed refresh preserves the last good frame');
     assert(requests.every(function (r) { return r.options.priority === 3; }), 'idle previews stay below channel-list work');
     fetchPreviewUrl('urgent', null, true);
-    assert(requests[3].options.priority === 1, 'visible previews receive foreground priority');
-    requests[3].done(null, { livestream: { thumbnail: { url: 'fixture:urgent' } } });
-    frames[2].done(fixtureFrame(), null);
+    assert(requests[4].options.priority === 1, 'visible previews receive foreground priority');
+    requests[4].done(null, { livestream: { thumbnail: { url: 'fixture:urgent' } } });
+    frames[4].done(fixtureFrame(), null);
     prunePreviews(['urgent']);
     assert(!previewCache.one && previewCache.urgent, 'pruning keeps only current preview targets');
   } finally { serviceGet = realService; loadPreviewFrame = realFrame; }

@@ -46,6 +46,12 @@ function checkSaver() {
   var idle = settings.saverMin * 60000;
   if (now - state.lastInput >= idle && now - saver.staticSince >= idle) showSaver();
 }
-function showSaver() { saver.on = true; document.getElementById('saver').className = 'on'; }
-function wakeSaver() { saver.on = false; document.getElementById('saver').className = ''; }
+function showSaver() { saver.on = true; suspendPreviews(); document.getElementById('saver').className = 'on'; }
+function wakeSaver() {
+  saver.on = false; document.getElementById('saver').className = '';
+  if (state.sidebarOpen) scheduleSidePreview();
+  if (chpop.open) chpopPreviewCard.update();
+  if (browse.open) scheduleBrowsePeek();
+  warmPreviews(true);
+}
 

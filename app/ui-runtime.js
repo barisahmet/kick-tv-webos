@@ -217,22 +217,35 @@
       if (rec.seen && !attached(rec.el)) releaseImage(rec);
     }
   }
-  function nearby(el) {
-    if (!attached(el) || !el.getBoundingClientRect) return false;
-    var rect = el.getBoundingClientRect(), margin = imageLimits.margin;
-    if (!rect.width || !rect.height) return false;
-    var top = 0, left = 0, right = root.innerWidth || 1920, bottom = root.innerHeight || 1080;
-    // Respect scroll containers, including a bottom-anchored chat transcript.
-    var parent = el.parentNode;
-    while (parent && parent !== doc.documentElement && parent.getBoundingClientRect) {
-      if (parent.clientHeight && (parent.scrollHeight > parent.clientHeight || parent.scrollWidth > parent.clientWidth)) {
-        var clip = parent.getBoundingClientRect();
-        top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom);
-        left = Math.max(left, clip.left); right = Math.min(right, clip.right);
-      }
-      parent = parent.parentNode;
+  // Share ancestor measurements across all images in this animation frame.
+  // Keep this pass local so detached chat rows are never retained between frames.
+  function imageBounds(node, frame) {
+    if (!node || node === doc.documentElement || !node.getBoundingClientRect) return frame.viewport;
+    if (node._uiBoundsFrame === frame.id) return node._uiBounds;
+    var bounds = imageBounds(node.parentNode, frame);
+    var height = node.clientHeight;
+    if (height && (node.scrollHeight > height || node.scrollWidth > node.clientWidth)) {
+      var clip = node.getBoundingClientRect();
+      bounds = { top: Math.max(bounds.top, clip.top), bottom: Math.min(bounds.bottom, clip.bottom),
+        left: Math.max(bounds.left, clip.left), right: Math.min(bounds.right, clip.right) };
     }
-    return rect.bottom >= top - margin && rect.top <= bottom + margin && rect.right >= left - margin && rect.left <= right + margin;
+    node._uiBoundsFrame = frame.id;
+    node._uiBounds = bounds;
+    return bounds;
+  }
+  var boundsFrame = 0;
+  function imageFrameBounds() {
+    return { id: ++boundsFrame, viewport: { top: 0, left: 0, right: root.innerWidth || 1920, bottom: root.innerHeight || 1080 } };
+  }
+  function nearby(el, frame) {
+    if (!attached(el) || !el.getBoundingClientRect) return false;
+    if (el._uiNearFrame === frame.id) return el._uiNear;
+    var rect = el.getBoundingClientRect(), margin = imageLimits.margin;
+    var bounds = imageBounds(el.parentNode, frame);
+    el._uiNearFrame = frame.id;
+    el._uiNear = !!(rect.width && rect.height && rect.bottom >= bounds.top - margin &&
+      rect.top <= bounds.bottom + margin && rect.right >= bounds.left - margin && rect.left <= bounds.right + margin);
+    return el._uiNear;
   }
   function scheduleImages() {
     if (imageFrame !== null) return;
@@ -240,6 +253,11 @@
   }
   function queueImageScan(container) {
     if (container && container.querySelectorAll && pendingImageScans.indexOf(container) === -1) {
+      for (var i = pendingImageScans.length - 1; i >= 0; i--) {
+        var other = pendingImageScans[i];
+        if (other.contains && other.contains(container)) return;
+        if (container.contains && container.contains(other)) pendingImageScans.splice(i, 1);
+      }
       if (pendingImageScans.length >= 8) pendingImageScans.shift();
       pendingImageScans.push(container);
     }
@@ -247,13 +265,14 @@
   }
   function pumpImages() {
     imageFrame = null; pruneImages();
+    var frame = imageFrameBounds();
     var scans = pendingImageScans; pendingImageScans = [];
-    for (var s = 0; s < scans.length; s++) scanImages(scans[s]);
+    for (var s = 0; s < scans.length; s++) scanImages(scans[s], frame);
     // Long chat histories must not keep decoding animated images above the
     // viewport or spend the live rows' image budget on distant messages.
     for (var e = 0; e < imageRecords.length; e++) {
       var old = imageRecords[e];
-      if (old.emote && (old.state === 'loaded' || old.state === 'loading') && !nearby(old.el)) {
+      if (old.emote && (old.state === 'loaded' || old.state === 'loading') && !nearby(old.el, frame)) {
         if (old.finish) old.finish(false, true); else emoteResident--;
         old.state = 'waiting'; old.el.removeAttribute('src'); old.el.setAttribute('data-ui-image-state', 'waiting');
       }
@@ -261,7 +280,7 @@
     for (var i = 0; i < imageRecords.length && imageActive < imageLimits.active; i++) {
       var rec = imageRecords[i];
       if (attached(rec.el)) rec.seen = true;
-      if (rec.state !== 'waiting' || (rec.emote && (emoteActive >= imageLimits.emoteActive || emoteResident >= imageLimits.emotes)) || !nearby(rec.el)) continue;
+      if (rec.state !== 'waiting' || (rec.emote && (emoteActive >= imageLimits.emoteActive || emoteResident >= imageLimits.emotes)) || !nearby(rec.el, frame)) continue;
       if (failedImage(rec.url)) { rec.state = 'error'; imageFallback(rec); continue; }
       startImage(rec);
     }
@@ -298,25 +317,26 @@
     rec.timer = setTimeout(function () { finish(false, false); }, 15000);
     try { image.src = rec.url; } catch (e) { finish(false, false); }
   }
-  function watch(el, url, label) {
+  function watch(el, url, label, frame) {
     if (!el || !el.setAttribute) return;
     url = typeof url === 'string' ? url : '';
     if (el._uiImage && el._uiImage.url === url) return;
     if (el._uiImage) releaseImage(el._uiImage);
     var isEmote = emote(el);
+    if (!frame && (isEmote || imageRecords.length >= imageLimits.watched)) frame = imageFrameBounds();
     if (isEmote) {
       // Distant chat history stays in the DOM as readable text, outside the
       // registry. A later scroll scan admits it only when it becomes nearby.
       if (el.getAttribute('data-ui-src') !== url) el.setAttribute('data-ui-src', url);
       var emoteLabel = String(label || el.alt || 'Image').slice(0, 256);
       if (el.alt !== emoteLabel) el.alt = emoteLabel;
-      if (attached(el) && !nearby(el)) return;
+      if (attached(el) && !nearby(el, frame)) return;
     }
     pruneImages();
     if (imageRecords.length >= imageLimits.watched) {
       var evict = -1;
       for (var i = 0; i < imageRecords.length; i++) {
-        if (!nearby(imageRecords[i].el)) { evict = i; break; }
+        if (!nearby(imageRecords[i].el, frame)) { evict = i; break; }
       }
       // Keep admitted nearby images stable even if one scan sees more nodes
       // than the registry can hold. Never evict them merely to re-add them.
@@ -335,10 +355,11 @@
     if (!url || failedImage(url)) { rec.state = 'error'; imageFallback(rec); return; }
     el.setAttribute('data-ui-image-state', 'waiting'); scheduleImages();
   }
-  function scanImages(container) {
+  function scanImages(container, frame) {
+    frame = frame || imageFrameBounds();
     if (container && container.querySelectorAll) {
       var elements = container.querySelectorAll('[data-ui-src], [data-src]');
-      for (var i = 0; i < elements.length; i++) watch(elements[i], elements[i].getAttribute('data-ui-src') || elements[i].getAttribute('data-src'), elements[i].getAttribute('alt') || elements[i].getAttribute('aria-label'));
+      for (var i = 0; i < elements.length; i++) watch(elements[i], elements[i].getAttribute('data-ui-src') || elements[i].getAttribute('data-src'), elements[i].getAttribute('alt') || elements[i].getAttribute('aria-label'), frame);
     }
   }
   root.UIImages = {
@@ -348,9 +369,10 @@
     scanSoon: function (container) { queueImageScan(container || doc); },
     // Just these nodes; for appends where the rest of the container is already known.
     watchNodes: function (nodes) {
+      var frame = imageFrameBounds();
       for (var i = 0; nodes && i < nodes.length; i++) {
         var n = nodes[i];
-        watch(n, n.getAttribute('data-ui-src') || n.getAttribute('data-src'), n.getAttribute('alt') || n.getAttribute('aria-label'));
+        watch(n, n.getAttribute('data-ui-src') || n.getAttribute('data-src'), n.getAttribute('alt') || n.getAttribute('aria-label'), frame);
       }
       scheduleImages();
     },

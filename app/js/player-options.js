@@ -103,9 +103,7 @@ function hlsConfig() {
   var cfg = {
     enableWorker: true, capLevelToPlayerSize: true,
     lowLatencyMode: !!settings.lowlatency,
-    // Nothing rewinds a live stream in this app, so 90s behind the playhead was
-    // pure retention — at a 1080p60 bitrate that is tens of megabytes on a TV that
-    // does not have them to spare.
+    // Keep short rewinds in memory. Longer jumps use the stream's recording.
     backBufferLength: 30, liveBackBufferLength: 30,
     manifestLoadingMaxRetry: 4, manifestLoadingRetryDelay: 1000,
     levelLoadingMaxRetry: 4, levelLoadingRetryDelay: 1000,
@@ -256,6 +254,7 @@ function liveSeekKey(key, repeat) {
   liveSeekBy(key === KEY.LEFT ? -step : step);
 }
 function liveSeekBy(delta) {
+  cancelRecordingLookup();
   var p = livePositions();
   if (!p) return;
   if (liveSeek.base === null) liveSeek.base = p.cur;
@@ -298,17 +297,29 @@ function applyLiveSeek() {
   if (!p) return;
   seekLiveTo(Math.max(0, Math.min(p.edge, base + delta)));
 }
+// On webOS, seekable can still start at zero after hls.js evicts old segments.
+// Seeking across a gap snaps back to live, so stay in the playhead's buffer.
+function tryLiveBufferSeek(video, t) {
+  var range = liveSeekRange(video), buffered = video.buffered, cur = video.currentTime;
+  if (!range || t < range.start + 1 || t > range.end - 1) return false;
+  for (var i = 0; buffered && i < buffered.length; i++) {
+    var start = buffered.start(i), end = buffered.end(i);
+    if (cur >= start && cur <= end && t >= start + 1 && t <= end - 1) {
+      try { video.currentTime = t; return true; } catch (e) { return false; }
+    }
+  }
+  return false;
+}
 // Put the picture at `target` seconds into the stream.
 function seekLiveTo(target) {
+  cancelRecordingLookup();
   var p = livePositions();
   if (!p || !state.current) return;
   if (p.edge - target <= LIVE_EDGE_SLACK_SEC) { goLive(); return; }
   var video = document.getElementById('video');
-  var range = liveSeekRange(video);
   var t = (video.currentTime || 0) + (target - p.cur);
-  if (range && t >= range.start + 1 && t <= range.end - 1) {
+  if (tryLiveBufferSeek(video, t)) {
     PB.userSeekUntil = Date.now() + 8000;      // a deliberate seek, not a freeze
-    try { video.currentTime = t; } catch (e) {}
     playVideo(video);
     drawLiveBar();
     return;
@@ -319,8 +330,7 @@ function seekLiveTo(target) {
 // a live picture that was paused or has drifted behind.
 function goLive() {
   resetLiveSeek();
-  liveRecordingSession++;        // a recording lookup still in flight must not land after this
-  if (liveRecordingPending) { liveRecordingPending = false; setBanner(''); }
+  cancelRecordingLookup();
   if (state.vod && state.vod.liveRewind) { exitVod(); return; }   // exitVod plays vodReturn
   if (!state.current) return;
   var video = document.getElementById('video');
@@ -335,15 +345,27 @@ function goLive() {
   if (liveBarVisible()) drawLiveBar();
 }
 var liveRecordingSession = 0, liveRecordingPending = false;
+var recordingCancel = null;
+function cancelRecordingLookup() {
+  if (!liveRecordingPending) return;
+  liveRecordingSession++;
+  liveRecordingPending = false;
+  var cancel = recordingCancel;
+  recordingCancel = null;
+  setBanner('');
+  if (typeof cancel === 'function') cancel();
+  else if (cancel && cancel.cancel) cancel.cancel();
+}
 function openLiveRecording(slug, wallMs) {
+  cancelRecordingLookup();
   var c = state.channels[slug];
   if (!c || !c.live) return;
   var ses = ++liveRecordingSession, session = PB.session;
   liveRecordingPending = true;
   setBanner('Switching to VOD...');
-  serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
+  var cancel = serviceGet('/api/v2/channels/' + encodeURIComponent(slug) + '/videos', function (err, data) {
     if (ses !== liveRecordingSession) return;
-    liveRecordingPending = false;
+    liveRecordingPending = false; recordingCancel = null;
     if (state.current !== slug || state.vod || session !== PB.session) return;
     setBanner('');
     var list = Array.isArray(data) ? data : ((data && data.data) || []);
@@ -366,6 +388,7 @@ function openLiveRecording(slug, wallMs) {
       recStartMs: recStart
     });
   }, { priority: 0 });
+  if (ses === liveRecordingSession && liveRecordingPending) recordingCancel = cancel;
 }
 // A rewound recording is a snapshot of the stream as it was when loaded. Reaching
 // its end either means there is more by now (load it again and carry on) or that
